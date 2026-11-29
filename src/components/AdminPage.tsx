@@ -692,7 +692,11 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     setFbActionSuccess(null);
     try {
       const token = await getAdminIdToken();
-      const updated = await activateFirebaseConnection(profile.id, token);
+      const updated = await activateFirebaseConnection(
+        profile.id,
+        token,
+        profile,
+      );
       setFbRegistry(updated);
       setFbActionSuccess(
         `Switched active Firebase to "${profile.projectId}". Reloading app...`,
@@ -3821,6 +3825,17 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                         >
                           {newConnDraftTest.message} (
                           {newConnDraftTest.latencyMs}ms)
+                        </div>
+                      )}
+
+                      {fbActionError && (
+                        <div className="rounded-xl bg-rose-500/12 border border-rose-500/25 px-3 py-2 text-xs text-rose-200">
+                          {fbActionError}
+                        </div>
+                      )}
+                      {fbActionSuccess && (
+                        <div className="rounded-xl bg-emerald-500/12 border border-emerald-500/25 px-3 py-2 text-xs text-emerald-200">
+                          {fbActionSuccess}
                         </div>
                       )}
 

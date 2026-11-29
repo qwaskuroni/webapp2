@@ -8,6 +8,7 @@ import {
 } from 'firebase/auth';
 import {doc, getDocFromServer, getFirestore} from 'firebase/firestore';
 import defaultAppletConfig from '../../firebase-applet-config.json';
+import firestoreRulesRaw from '../../firestore.rules?raw';
 
 export interface FirebaseConnectionProfile {
   id: string;
@@ -180,6 +181,30 @@ export function getBootstrappedFirebaseConfig(): FirebaseConnectionProfile {
   return cached.activeConfig;
 }
 
+function isJsonResponse(res: Response): boolean {
+  const contentType = res.headers.get('content-type') || '';
+  return contentType.toLowerCase().includes('application/json');
+}
+
+export async function hasRemoteConnectionsApi(): Promise<boolean> {
+  if (typeof window === 'undefined') return false;
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 1500);
+  try {
+    const res = await fetch('/api/firebase-connections', {
+      method: 'GET',
+      headers: {Accept: 'application/json'},
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    return res.ok && isJsonResponse(res);
+  } catch {
+    return false;
+  } finally {
+    window.clearTimeout(timeout);
+  }
+}
+
 export async function bootstrapFirebaseConfig(): Promise<FirebaseConnectionProfile> {
   if (typeof window === 'undefined') {
     return getBootstrappedFirebaseConfig();
@@ -195,7 +220,7 @@ export async function bootstrapFirebaseConfig(): Promise<FirebaseConnectionProfi
       cache: 'no-store',
       signal: controller.signal,
     });
-    if (res.ok) {
+    if (res.ok && isJsonResponse(res)) {
       const data = (await res.json()) as FirebaseConnectionsRegistry;
       if (data?.activeConfig?.projectId && data?.activeConfig?.apiKey) {
         saveCachedRegistry(data);
@@ -222,7 +247,7 @@ export async function checkRemoteActiveConnectionChanged(
       headers: {Accept: 'application/json'},
       cache: 'no-store',
     });
-    if (!res.ok) return false;
+    if (!res.ok || !isJsonResponse(res)) return false;
     const data = (await res.json()) as FirebaseConnectionsRegistry;
     if (!data?.activeConfig?.projectId) return false;
     const nextDbId = data.activeConfig.firestoreDatabaseId || '(default)';
@@ -246,7 +271,7 @@ export async function fetchFirebaseConnections(): Promise<FirebaseConnectionsReg
       headers: {Accept: 'application/json'},
       cache: 'no-store',
     });
-    if (res.ok) {
+    if (res.ok && isJsonResponse(res)) {
       const data = (await res.json()) as FirebaseConnectionsRegistry;
       if (data?.activeConfig && Array.isArray(data.connections)) {
         saveCachedRegistry(data);
@@ -259,22 +284,76 @@ export async function fetchFirebaseConnections(): Promise<FirebaseConnectionsReg
   return loadCachedRegistry();
 }
 
+function saveConnectionLocally(
+  input: NewFirebaseConnectionInput,
+  activate: boolean,
+): FirebaseConnectionsRegistry {
+  const current = loadCachedRegistry();
+  const now = Date.now();
+  const projectId = input.projectId.trim();
+  const dbId = input.firestoreDatabaseId.trim() || '(default)';
+  const existingIdx = current.connections.findIndex(
+    (c) =>
+      c.projectId === projectId &&
+      (c.firestoreDatabaseId || '(default)') === dbId,
+  );
+
+  const savedProfile: FirebaseConnectionProfile = {
+    id:
+      existingIdx >= 0
+        ? current.connections[existingIdx].id
+        : `conn_${projectId.replace(/[^a-zA-Z0-9_-]/g, '_')}_${now.toString(36)}`,
+    label: input.label.trim() || `Firebase (${projectId})`,
+    projectId,
+    appId: input.appId.trim(),
+    apiKey: input.apiKey.trim(),
+    authDomain: input.authDomain.trim() || `${projectId}.firebaseapp.com`,
+    firestoreDatabaseId: dbId,
+    storageBucket: input.storageBucket?.trim() || '',
+    messagingSenderId: input.messagingSenderId?.trim() || '',
+    measurementId: input.measurementId?.trim() || '',
+    createdAt:
+      existingIdx >= 0 ? current.connections[existingIdx].createdAt : now,
+    updatedAt: now,
+  };
+
+  const nextConnections =
+    existingIdx >= 0
+      ? current.connections.map((c, idx) =>
+          idx === existingIdx ? savedProfile : c,
+        )
+      : [...current.connections, savedProfile];
+
+  const next: FirebaseConnectionsRegistry = {
+    activeId: activate ? savedProfile.id : current.activeId,
+    activeConfig: activate ? savedProfile : current.activeConfig,
+    connections: nextConnections,
+    updatedAt: now,
+  };
+  saveCachedRegistry(next);
+  return next;
+}
+
 export async function addFirebaseConnection(
   input: NewFirebaseConnectionInput,
   idToken: string,
   activate = false,
 ): Promise<FirebaseConnectionsRegistry> {
-  const res = await fetch('/api/firebase-connections', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`,
-    },
-    body: JSON.stringify({...input, activate}),
-  });
+  let res: Response | null = null;
+  try {
+    res = await fetch('/api/firebase-connections', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({...input, activate}),
+    });
+  } catch {
+    return saveConnectionLocally(input, activate);
+  }
 
-  const contentType = res.headers.get('content-type') || '';
-  if (contentType.includes('application/json')) {
+  if (isJsonResponse(res)) {
     const payload = (await res.json()) as FirebaseConnectionsRegistry & {
       error?: string;
     };
@@ -285,57 +364,64 @@ export async function addFirebaseConnection(
     return payload;
   }
 
-  // Fallback for pure static deployment without Node backend
-  if (res.status === 404 || res.status === 405) {
-    const current = loadCachedRegistry();
-    const now = Date.now();
-    const created: FirebaseConnectionProfile = {
-      id: `conn_${input.projectId.replace(/[^a-zA-Z0-9_-]/g, '_')}_${now.toString(36)}`,
-      label: input.label.trim() || `Firebase (${input.projectId})`,
-      projectId: input.projectId.trim(),
-      appId: input.appId.trim(),
-      apiKey: input.apiKey.trim(),
-      authDomain:
-        input.authDomain.trim() || `${input.projectId.trim()}.firebaseapp.com`,
-      firestoreDatabaseId: input.firestoreDatabaseId.trim() || '(default)',
-      storageBucket: input.storageBucket?.trim() || '',
-      messagingSenderId: input.messagingSenderId?.trim() || '',
-      measurementId: input.measurementId?.trim() || '',
-      createdAt: now,
-      updatedAt: now,
-    };
-    const next: FirebaseConnectionsRegistry = {
-      activeId: activate ? created.id : current.activeId,
-      activeConfig: activate ? created : current.activeConfig,
-      connections: [...current.connections, created],
-      updatedAt: now,
-    };
-    saveCachedRegistry(next);
-    return next;
+  // Fallback for static deployments (e.g., Netlify SPA redirect returning 200 text/html, or 404/405)
+  return saveConnectionLocally(input, activate);
+}
+
+function activateConnectionLocally(
+  id: string,
+  fallbackProfile?: FirebaseConnectionProfile,
+): FirebaseConnectionsRegistry {
+  const current = loadCachedRegistry();
+  let target = current.connections.find((c) => c.id === id);
+  let nextConnections = current.connections;
+
+  if (!target && fallbackProfile) {
+    target = fallbackProfile;
+    nextConnections = [...current.connections, fallbackProfile];
   }
 
-  throw new Error('Failed to save Firebase connection.');
+  if (!target) {
+    throw new Error('Firebase connection not found.');
+  }
+
+  const next: FirebaseConnectionsRegistry = {
+    activeId: target.id,
+    activeConfig: target,
+    connections: nextConnections,
+    updatedAt: Date.now(),
+  };
+  saveCachedRegistry(next);
+  return next;
 }
 
 export async function activateFirebaseConnection(
   id: string,
   idToken: string,
+  fallbackProfile?: FirebaseConnectionProfile,
 ): Promise<FirebaseConnectionsRegistry> {
-  const res = await fetch(
-    `/api/firebase-connections/${encodeURIComponent(id)}/activate`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${idToken}`,
+  let res: Response | null = null;
+  try {
+    res = await fetch(
+      `/api/firebase-connections/${encodeURIComponent(id)}/activate`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+        },
       },
-    },
-  );
+    );
+  } catch {
+    return activateConnectionLocally(id, fallbackProfile);
+  }
 
-  const contentType = res.headers.get('content-type') || '';
-  if (contentType.includes('application/json')) {
+  if (isJsonResponse(res)) {
     const payload = (await res.json()) as FirebaseConnectionsRegistry & {
       error?: string;
     };
+    if (res.status === 404 && fallbackProfile) {
+      return addFirebaseConnection(fallbackProfile, idToken, true);
+    }
     if (!res.ok) {
       throw new Error(
         payload.error || 'Failed to switch active Firebase connection.',
@@ -345,41 +431,44 @@ export async function activateFirebaseConnection(
     return payload;
   }
 
-  if (res.status === 404 || res.status === 405) {
-    const current = loadCachedRegistry();
-    const target = current.connections.find((c) => c.id === id);
-    if (!target) {
-      throw new Error('Firebase connection not found.');
-    }
-    const next: FirebaseConnectionsRegistry = {
-      activeId: target.id,
-      activeConfig: target,
-      connections: current.connections,
-      updatedAt: Date.now(),
-    };
-    saveCachedRegistry(next);
-    return next;
-  }
+  // Fallback for static deployments (e.g., Netlify SPA redirect returning 200 text/html, or 404/405)
+  return activateConnectionLocally(id, fallbackProfile);
+}
 
-  throw new Error('Failed to switch active Firebase connection.');
+function deleteConnectionLocally(id: string): FirebaseConnectionsRegistry {
+  const current = loadCachedRegistry();
+  if (current.activeId === id) {
+    throw new Error('Cannot delete the active Firebase connection.');
+  }
+  const next: FirebaseConnectionsRegistry = {
+    ...current,
+    connections: current.connections.filter((c) => c.id !== id),
+    updatedAt: Date.now(),
+  };
+  saveCachedRegistry(next);
+  return next;
 }
 
 export async function deleteFirebaseConnection(
   id: string,
   idToken: string,
 ): Promise<FirebaseConnectionsRegistry> {
-  const res = await fetch(
-    `/api/firebase-connections/${encodeURIComponent(id)}`,
-    {
-      method: 'DELETE',
-      headers: {
-        Authorization: `Bearer ${idToken}`,
+  let res: Response | null = null;
+  try {
+    res = await fetch(
+      `/api/firebase-connections/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+        },
       },
-    },
-  );
+    );
+  } catch {
+    return deleteConnectionLocally(id);
+  }
 
-  const contentType = res.headers.get('content-type') || '';
-  if (contentType.includes('application/json')) {
+  if (isJsonResponse(res)) {
     const payload = (await res.json()) as FirebaseConnectionsRegistry & {
       error?: string;
     };
@@ -392,37 +481,29 @@ export async function deleteFirebaseConnection(
     return payload;
   }
 
-  if (res.status === 404 || res.status === 405) {
-    const current = loadCachedRegistry();
-    if (current.activeId === id) {
-      throw new Error('Cannot delete the active Firebase connection.');
-    }
-    const next: FirebaseConnectionsRegistry = {
-      ...current,
-      connections: current.connections.filter((c) => c.id !== id),
-      updatedAt: Date.now(),
-    };
-    saveCachedRegistry(next);
-    return next;
-  }
-
-  throw new Error('Failed to delete Firebase connection.');
+  return deleteConnectionLocally(id);
 }
 
 export async function fetchFirestoreRulesText(): Promise<string> {
-  const res = await fetch('/api/firestore-rules', {
-    method: 'GET',
-    headers: {Accept: 'application/json'},
-    cache: 'no-store',
-  });
-  if (!res.ok) {
-    throw new Error('Could not load firestore.rules from server.');
+  try {
+    const res = await fetch('/api/firestore-rules', {
+      method: 'GET',
+      headers: {Accept: 'application/json'},
+      cache: 'no-store',
+    });
+    if (res.ok && isJsonResponse(res)) {
+      const data = (await res.json()) as {rules?: string};
+      if (data.rules) {
+        return data.rules;
+      }
+    }
+  } catch {
+    // Fallback to bundled firestore.rules text on static hosting
   }
-  const data = (await res.json()) as {rules?: string};
-  if (!data.rules) {
-    throw new Error('firestore.rules is empty.');
+  if (firestoreRulesRaw) {
+    return firestoreRulesRaw;
   }
-  return data.rules;
+  throw new Error('Could not load firestore.rules.');
 }
 
 /**

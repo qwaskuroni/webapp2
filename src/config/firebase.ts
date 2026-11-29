@@ -20,6 +20,7 @@ import {
   checkRemoteActiveConnectionChanged,
   clearCachedFirebaseConnectionConfig,
   getBootstrappedFirebaseConfig,
+  hasRemoteConnectionsApi,
 } from '../services/firebaseConnections';
 
 export const ADMIN_EMAIL = 'gameghor45@gmail.com';
@@ -126,7 +127,13 @@ export async function performFullSystemRefresh(): Promise<void> {
     return;
   }
 
-  clearCachedFirebaseConnectionConfig();
+  const hasRemoteApi = await withTimeout(
+    hasRemoteConnectionsApi().catch(() => false),
+    1200,
+  );
+  if (hasRemoteApi) {
+    clearCachedFirebaseConnectionConfig();
+  }
   try {
     window.localStorage.removeItem('chat_brand_profile_v1');
     window.localStorage.removeItem('chat_welcome_call_config_v1');
