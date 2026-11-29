@@ -1,0 +1,6 @@
+{
+  "name": "Messages",
+  "description": "A modern, mobile-first single-page messaging interface.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,608 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidSessionId(id) {
+      return id is string && id.size() >= 16 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        (request.auth.token.email == 'gameghor45@gmail.com' && request.auth.token.email_verified == true) ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isAdminIdentity() {
+      return isSignedIn() &&
+        request.auth.token.email == 'gameghor45@gmail.com' &&
+        request.auth.token.email_verified == true;
+    }
+
+    function isValidConversation(data, sessionId) {
+      return data.keys().hasAll([
+          'sessionId',
+          'customerLabel',
+          'lastMessageText',
+          'lastSender',
+          'messageCount',
+          'unreadByAdmin',
+          'welcomeSent',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'sessionId',
+          'customerLabel',
+          'lastMessageText',
+          'lastSender',
+          'messageCount',
+          'unreadByAdmin',
+          'welcomeSent',
+          'secondReplySent',
+          'thirdReplySent',
+          'fourthReplySent',
+          'welcomeCallUsed',
+          'codePromptSent',
+          'postCodeReplySent',
+          'submittedCode',
+          'codeStatus',
+          'codeSubmittedAt',
+          'customCallVideoId',
+          'customCallVideoFileName',
+          'customCallVideoMimeType',
+          'customCallDurationMin',
+          'customCallUsed',
+          'customCallApprovedAt',
+          'lastCallType',
+          'lastCallDurationSec',
+          'lastCallOutcome',
+          'lastCallAt',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.sessionId is string &&
+        data.sessionId == sessionId &&
+        data.customerLabel is string &&
+        data.customerLabel.size() >= 1 &&
+        data.customerLabel.size() <= 64 &&
+        data.lastMessageText is string &&
+        data.lastMessageText.size() <= 500 &&
+        data.lastSender is string &&
+        data.lastSender in ['customer', 'remote', 'welcome'] &&
+        data.messageCount is number &&
+        data.messageCount >= 0 &&
+        data.unreadByAdmin is number &&
+        data.unreadByAdmin >= 0 &&
+        data.welcomeSent is bool &&
+        (!('secondReplySent' in data) || data.secondReplySent is bool) &&
+        (!('thirdReplySent' in data) || data.thirdReplySent is bool) &&
+        (!('fourthReplySent' in data) || data.fourthReplySent is bool) &&
+        (!('welcomeCallUsed' in data) || data.welcomeCallUsed is bool) &&
+        (!('codePromptSent' in data) || data.codePromptSent is bool) &&
+        (!('postCodeReplySent' in data) || data.postCodeReplySent is bool) &&
+        (!('submittedCode' in data) || (data.submittedCode is string && data.submittedCode.size() <= 64)) &&
+        (!('codeStatus' in data) || (data.codeStatus is string && data.codeStatus in ['none', 'pending', 'approved', 'rejected'])) &&
+        (!('codeSubmittedAt' in data) || data.codeSubmittedAt is timestamp) &&
+        (!('customCallVideoId' in data) || (data.customCallVideoId is string && (data.customCallVideoId == '' || isValidId(data.customCallVideoId)))) &&
+        (!('customCallVideoFileName' in data) || (data.customCallVideoFileName is string && data.customCallVideoFileName.size() <= 200)) &&
+        (!('customCallVideoMimeType' in data) || (data.customCallVideoMimeType is string && data.customCallVideoMimeType.size() <= 100)) &&
+        (!('customCallDurationMin' in data) || (data.customCallDurationMin is number && data.customCallDurationMin >= 1 && data.customCallDurationMin <= 180)) &&
+        (!('customCallUsed' in data) || data.customCallUsed is bool) &&
+        (!('customCallApprovedAt' in data) || data.customCallApprovedAt is timestamp) &&
+        (!('lastCallType' in data) || (data.lastCallType is string && data.lastCallType in ['video', 'audio'])) &&
+        (!('lastCallDurationSec' in data) || (data.lastCallDurationSec is number && data.lastCallDurationSec >= 0 && data.lastCallDurationSec <= 14400)) &&
+        (!('lastCallOutcome' in data) || (data.lastCallOutcome is string && data.lastCallOutcome in ['completed', 'missed', 'cancelled'])) &&
+        (!('lastCallAt' in data) || data.lastCallAt is timestamp) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidMessage(data) {
+      return data.keys().hasAll(['sender', 'text', 'status', 'createdAt']) &&
+        data.keys().hasOnly([
+          'sender',
+          'text',
+          'status',
+          'audioId',
+          'audioMimeType',
+          'audioDurationSec',
+          'imageDataUrl',
+          'attachmentName',
+          'attachmentKind',
+          'attachmentSize',
+          'messageKind',
+          'callType',
+          'callDurationSec',
+          'callOutcome',
+          'createdAt'
+        ]) &&
+        data.sender is string &&
+        data.sender in ['customer', 'remote', 'welcome'] &&
+        data.text is string &&
+        data.text.size() <= 4000 &&
+        data.status is string &&
+        data.status in ['sent', 'delivered', 'seen'] &&
+        data.createdAt is timestamp &&
+        (!('audioId' in data) || (data.audioId is string && isValidId(data.audioId))) &&
+        (!('audioMimeType' in data) || (data.audioMimeType is string && data.audioMimeType.size() <= 100)) &&
+        (!('audioDurationSec' in data) || (data.audioDurationSec is number && data.audioDurationSec >= 0 && data.audioDurationSec <= 3600)) &&
+        (!('imageDataUrl' in data) || (data.imageDataUrl is string && data.imageDataUrl.size() <= 500000)) &&
+        (!('attachmentName' in data) || (data.attachmentName is string && data.attachmentName.size() <= 200)) &&
+        (!('attachmentKind' in data) || (data.attachmentKind is string && data.attachmentKind in ['image', 'file'])) &&
+        (!('attachmentSize' in data) || (data.attachmentSize is number && data.attachmentSize >= 0)) &&
+        (!('messageKind' in data) || (data.messageKind is string && data.messageKind in ['standard', 'codePrompt', 'callLog'])) &&
+        (!('callType' in data) || (data.callType is string && data.callType in ['video', 'audio'])) &&
+        (!('callDurationSec' in data) || (data.callDurationSec is number && data.callDurationSec >= 0 && data.callDurationSec <= 14400)) &&
+        (!('callOutcome' in data) || (data.callOutcome is string && data.callOutcome in ['completed', 'missed', 'cancelled']));
+    }
+
+    function isValidWelcomeSettings(data) {
+      return data.keys().hasAll(['enabled', 'updatedAt']) &&
+        data.keys().hasOnly(['enabled', 'updatedAt']) &&
+        data.enabled is bool &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidBrandProfile(data) {
+      return data.keys().hasAll(['displayName', 'logoDataUrl', 'updatedAt']) &&
+        data.keys().hasOnly(['displayName', 'appName', 'logoDataUrl', 'appIconDataUrl', 'updatedAt']) &&
+        data.displayName is string &&
+        data.displayName.size() <= 64 &&
+        (!('appName' in data) || (data.appName is string && data.appName.size() <= 64)) &&
+        data.logoDataUrl is string &&
+        data.logoDataUrl.size() <= 500000 &&
+        (!('appIconDataUrl' in data) || (data.appIconDataUrl is string && data.appIconDataUrl.size() <= 500000)) &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidPwaInstall(data, installId) {
+      return data.keys().hasAll(['installId', 'platform', 'source', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['installId', 'platform', 'source', 'userAgent', 'createdAt', 'updatedAt']) &&
+        data.installId is string &&
+        data.installId == installId &&
+        data.platform is string &&
+        data.platform in ['android-chrome', 'ios-safari', 'ios-other', 'other'] &&
+        data.source is string &&
+        data.source in ['appinstalled', 'standalone-launch'] &&
+        (!('userAgent' in data) || (data.userAgent is string && data.userAgent.size() <= 200)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidWelcomeItem(data) {
+      return data.keys().hasAll(['order', 'type', 'text', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'order',
+          'type',
+          'text',
+          'audioId',
+          'fileName',
+          'mimeType',
+          'durationSec',
+          'updatedAt'
+        ]) &&
+        data.order is number &&
+        data.order >= 0 &&
+        data.order <= 500 &&
+        data.type is string &&
+        data.type in ['text', 'audio'] &&
+        data.text is string &&
+        data.text.size() <= 4000 &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time &&
+        (!('audioId' in data) || (data.audioId is string && isValidId(data.audioId))) &&
+        (!('fileName' in data) || (data.fileName is string && data.fileName.size() <= 200)) &&
+        (!('mimeType' in data) || (data.mimeType is string && data.mimeType.size() <= 100)) &&
+        (!('durationSec' in data) || (data.durationSec is number && data.durationSec >= 0 && data.durationSec <= 3600));
+    }
+
+    function isValidAudioChunk(data) {
+      return data.keys().hasAll(['index', 'totalChunks', 'mimeType', 'data', 'createdAt']) &&
+        data.keys().hasOnly(['index', 'totalChunks', 'mimeType', 'data', 'createdAt']) &&
+        data.index is number &&
+        data.index >= 0 &&
+        data.index < 100 &&
+        data.totalChunks is number &&
+        data.totalChunks >= 1 &&
+        data.totalChunks <= 100 &&
+        data.mimeType is string &&
+        data.mimeType.size() <= 100 &&
+        data.data is string &&
+        data.data.size() <= 500000 &&
+        data.createdAt is timestamp &&
+        data.createdAt == request.time;
+    }
+
+    function isValidWelcomeCallSettings(data) {
+      return data.keys().hasAll([
+          'enabled',
+          'videoId',
+          'videoFileName',
+          'videoMimeType',
+          'videoDurationSec',
+          'callDurationSec',
+          'ringDurationSec',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'enabled',
+          'videoId',
+          'videoFileName',
+          'videoMimeType',
+          'videoDurationSec',
+          'callDurationSec',
+          'ringDurationSec',
+          'updatedAt'
+        ]) &&
+        data.enabled is bool &&
+        data.videoId is string &&
+        (data.videoId == '' || isValidId(data.videoId)) &&
+        data.videoFileName is string &&
+        data.videoFileName.size() <= 200 &&
+        data.videoMimeType is string &&
+        data.videoMimeType.size() <= 100 &&
+        data.videoDurationSec is number &&
+        data.videoDurationSec >= 0 &&
+        data.videoDurationSec <= 3600 &&
+        data.callDurationSec is number &&
+        data.callDurationSec >= 5 &&
+        data.callDurationSec <= 300 &&
+        data.ringDurationSec is number &&
+        data.ringDurationSec >= 1 &&
+        data.ringDurationSec <= 30 &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidVideoChunk(data) {
+      return data.keys().hasAll(['index', 'totalChunks', 'mimeType', 'data', 'createdAt']) &&
+        data.keys().hasOnly(['index', 'totalChunks', 'mimeType', 'data', 'createdAt']) &&
+        data.index is number &&
+        data.index >= 0 &&
+        data.index < 450 &&
+        data.totalChunks is number &&
+        data.totalChunks >= 1 &&
+        data.totalChunks <= 450 &&
+        data.mimeType is string &&
+        data.mimeType.size() <= 100 &&
+        data.data is string &&
+        data.data.size() <= 500000 &&
+        data.createdAt is timestamp &&
+        data.createdAt == request.time;
+    }
+
+    // Startup connection check document
+    match /test/connection {
+      allow get: if true;
+    }
+
+    // Trusted admin lookup table
+    match /admins/{uid} {
+      allow get: if isSignedIn() && request.auth.uid == uid;
+    }
+
+    // Header name and profile logo configured by admin
+    match /settings/branding {
+      allow get: if true;
+      allow create, update: if isAdmin() && isValidBrandProfile(incoming());
+      allow delete: if isAdmin();
+    }
+
+    // 1st message welcome settings & ordered items
+    match /settings/welcome {
+      allow get: if true;
+      allow create, update: if isAdmin() && isValidWelcomeSettings(incoming());
+      allow delete: if isAdmin();
+
+      match /items/{itemId} {
+        allow get: if isValidId(itemId);
+        allow list: if true;
+        allow create, update: if isAdmin() && isValidId(itemId) && isValidWelcomeItem(incoming());
+        allow delete: if isAdmin() && isValidId(itemId);
+      }
+    }
+
+    // 2nd message follow-up settings & ordered items
+    match /settings/secondReply {
+      allow get: if true;
+      allow create, update: if isAdmin() && isValidWelcomeSettings(incoming());
+      allow delete: if isAdmin();
+
+      match /items/{itemId} {
+        allow get: if isValidId(itemId);
+        allow list: if true;
+        allow create, update: if isAdmin() && isValidId(itemId) && isValidWelcomeItem(incoming());
+        allow delete: if isAdmin() && isValidId(itemId);
+      }
+    }
+
+    // 3rd message follow-up settings & ordered items
+    match /settings/thirdReply {
+      allow get: if true;
+      allow create, update: if isAdmin() && isValidWelcomeSettings(incoming());
+      allow delete: if isAdmin();
+
+      match /items/{itemId} {
+        allow get: if isValidId(itemId);
+        allow list: if true;
+        allow create, update: if isAdmin() && isValidId(itemId) && isValidWelcomeItem(incoming());
+        allow delete: if isAdmin() && isValidId(itemId);
+      }
+    }
+
+    // 4th message follow-up settings & ordered items
+    match /settings/fourthReply {
+      allow get: if true;
+      allow create, update: if isAdmin() && isValidWelcomeSettings(incoming());
+      allow delete: if isAdmin();
+
+      match /items/{itemId} {
+        allow get: if isValidId(itemId);
+        allow list: if true;
+        allow create, update: if isAdmin() && isValidId(itemId) && isValidWelcomeItem(incoming());
+        allow delete: if isAdmin() && isValidId(itemId);
+      }
+    }
+
+    // Welcome call video & timer settings
+    match /settings/welcomeCall {
+      allow get: if true;
+      allow create, update: if isAdmin() && isValidWelcomeCallSettings(incoming());
+      allow delete: if isAdmin();
+    }
+
+    // Auto messages sent after 1st welcome call ends
+    match /settings/afterCall {
+      allow get: if true;
+      allow create, update: if isAdmin() && isValidWelcomeSettings(incoming());
+      allow delete: if isAdmin();
+
+      match /items/{itemId} {
+        allow get: if isValidId(itemId);
+        allow list: if true;
+        allow create, update: if isAdmin() && isValidId(itemId) && isValidWelcomeItem(incoming());
+        allow delete: if isAdmin() && isValidId(itemId);
+      }
+    }
+
+    // Auto messages sent on 2nd+ repeat calls
+    match /settings/repeatCall {
+      allow get: if true;
+      allow create, update: if isAdmin() && isValidWelcomeSettings(incoming());
+      allow delete: if isAdmin();
+
+      match /items/{itemId} {
+        allow get: if isValidId(itemId);
+        allow list: if true;
+        allow create, update: if isAdmin() && isValidId(itemId) && isValidWelcomeItem(incoming());
+        allow delete: if isAdmin() && isValidId(itemId);
+      }
+    }
+
+    // Post-welcome code verification prompt settings & items
+    match /settings/codePrompt {
+      allow get: if true;
+      allow create, update: if isAdmin() && isValidWelcomeSettings(incoming());
+      allow delete: if isAdmin();
+
+      match /items/{itemId} {
+        allow get: if isValidId(itemId);
+        allow list: if true;
+        allow create, update: if isAdmin() && isValidId(itemId) && isValidWelcomeItem(incoming());
+        allow delete: if isAdmin() && isValidId(itemId);
+      }
+    }
+
+    // Auto messages sent when customer messages instead of making approved video call
+    match /settings/postCodeReply {
+      allow get: if true;
+      allow create, update: if isAdmin() && isValidWelcomeSettings(incoming());
+      allow delete: if isAdmin();
+
+      match /items/{itemId} {
+        allow get: if isValidId(itemId);
+        allow list: if true;
+        allow create, update: if isAdmin() && isValidId(itemId) && isValidWelcomeItem(incoming());
+        allow delete: if isAdmin() && isValidId(itemId);
+      }
+    }
+
+    // Customer conversations (strictly private per unguessable sessionId; list only for admin)
+    match /conversations/{sessionId} {
+      allow list: if isAdminIdentity();
+      allow get: if isValidSessionId(sessionId);
+      allow create: if isValidSessionId(sessionId) &&
+        isValidConversation(incoming(), sessionId) &&
+        incoming().createdAt == request.time &&
+        !('submittedCode' in incoming()) &&
+        !('codeSubmittedAt' in incoming()) &&
+        !('customCallVideoId' in incoming()) &&
+        !('customCallVideoFileName' in incoming()) &&
+        !('customCallVideoMimeType' in incoming()) &&
+        !('customCallDurationMin' in incoming()) &&
+        !('customCallApprovedAt' in incoming()) &&
+        (!('codeStatus' in incoming()) || incoming().codeStatus == 'none');
+      allow update: if isValidSessionId(sessionId) &&
+        isValidConversation(incoming(), sessionId) &&
+        incoming().sessionId == existing().sessionId &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          isAdmin() ||
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'lastMessageText',
+              'lastSender',
+              'messageCount',
+              'unreadByAdmin',
+              'welcomeSent',
+              'secondReplySent',
+              'thirdReplySent',
+              'fourthReplySent',
+              'welcomeCallUsed',
+              'codePromptSent',
+              'postCodeReplySent',
+              'submittedCode',
+              'codeStatus',
+              'codeSubmittedAt',
+              'customCallUsed',
+              'lastCallType',
+              'lastCallDurationSec',
+              'lastCallOutcome',
+              'lastCallAt',
+              'updatedAt'
+            ]) &&
+            (!('codeStatus' in incoming().diff(existing()).affectedKeys()) || incoming().codeStatus == 'pending') &&
+            (!('codeSubmittedAt' in incoming().diff(existing()).affectedKeys()) || incoming().codeSubmittedAt == request.time) &&
+            (!('lastCallAt' in incoming().diff(existing()).affectedKeys()) || incoming().lastCallAt == request.time) &&
+            (
+              !('submittedCode' in incoming().diff(existing()).affectedKeys()) ||
+              (
+                incoming().submittedCode.size() >= 1 &&
+                incoming().codeStatus == 'pending' &&
+                incoming().codeSubmittedAt == request.time
+              )
+            )
+          )
+        );
+      allow delete: if isAdmin() && isValidSessionId(sessionId);
+
+      match /messages/{messageId} {
+        allow get: if isValidSessionId(sessionId) && isValidId(messageId);
+        allow list: if isValidSessionId(sessionId);
+        allow create: if isValidSessionId(sessionId) &&
+          isValidId(messageId) &&
+          isValidMessage(incoming()) &&
+          incoming().createdAt == request.time &&
+          (
+            exists(/databases/$(database)/documents/conversations/$(sessionId)) ||
+            existsAfter(/databases/$(database)/documents/conversations/$(sessionId))
+          ) &&
+          (
+            isAdmin() ||
+            incoming().sender == 'customer' ||
+            (
+              incoming().sender == 'welcome' &&
+              (
+                (
+                  'messageKind' in incoming() &&
+                  incoming().messageKind == 'codePrompt' &&
+                  (
+                    !exists(/databases/$(database)/documents/settings/codePrompt) ||
+                    get(/databases/$(database)/documents/settings/codePrompt).data.enabled == true
+                  )
+                ) ||
+                (
+                  exists(/databases/$(database)/documents/settings/welcome) &&
+                  get(/databases/$(database)/documents/settings/welcome).data.enabled == true
+                ) ||
+                (
+                  exists(/databases/$(database)/documents/settings/secondReply) &&
+                  get(/databases/$(database)/documents/settings/secondReply).data.enabled == true
+                ) ||
+                (
+                  exists(/databases/$(database)/documents/settings/thirdReply) &&
+                  get(/databases/$(database)/documents/settings/thirdReply).data.enabled == true
+                ) ||
+                (
+                  exists(/databases/$(database)/documents/settings/fourthReply) &&
+                  get(/databases/$(database)/documents/settings/fourthReply).data.enabled == true
+                ) ||
+                (
+                  exists(/databases/$(database)/documents/settings/afterCall) &&
+                  get(/databases/$(database)/documents/settings/afterCall).data.enabled == true
+                ) ||
+                (
+                  exists(/databases/$(database)/documents/settings/repeatCall) &&
+                  get(/databases/$(database)/documents/settings/repeatCall).data.enabled == true
+                ) ||
+                (
+                  exists(/databases/$(database)/documents/settings/codePrompt) &&
+                  get(/databases/$(database)/documents/settings/codePrompt).data.enabled == true
+                ) ||
+                (
+                  exists(/databases/$(database)/documents/settings/postCodeReply) &&
+                  get(/databases/$(database)/documents/settings/postCodeReply).data.enabled == true
+                )
+              )
+            )
+          );
+        allow update: if isValidSessionId(sessionId) &&
+          isValidId(messageId) &&
+          isValidMessage(incoming()) &&
+          incoming().sender == existing().sender &&
+          incoming().text == existing().text &&
+          incoming().createdAt == existing().createdAt &&
+          (
+            isAdmin() ||
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['status']) &&
+              incoming().status in ['sent', 'delivered', 'seen']
+            )
+          );
+        allow delete: if isAdmin() && isValidSessionId(sessionId) && isValidId(messageId);
+      }
+    }
+
+    // Chunked audio storage for voice messages and welcome recordings
+    match /audioFiles/{audioId}/chunks/{chunkId} {
+      allow get: if isValidId(audioId) && isValidId(chunkId);
+      allow list: if isValidId(audioId);
+      allow create: if isValidId(audioId) &&
+        isValidId(chunkId) &&
+        isValidAudioChunk(incoming());
+      allow delete: if isAdmin() && isValidId(audioId) && isValidId(chunkId);
+    }
+
+    // Chunked video storage for welcome and custom video calls
+    match /videoFiles/{videoId}/chunks/{chunkId} {
+      allow get: if isValidId(videoId) && isValidId(chunkId);
+      allow list: if isValidId(videoId);
+      allow create: if isAdmin() &&
+        isValidId(videoId) &&
+        isValidId(chunkId) &&
+        isValidVideoChunk(incoming());
+      allow delete: if isAdmin() && isValidId(videoId) && isValidId(chunkId);
+    }
+
+    // Unique device PWA install analytics (list strictly for admin)
+    match /pwaInstalls/{installId} {
+      allow list: if isAdminIdentity();
+      allow get: if isAdminIdentity() || isValidSessionId(installId);
+      allow create: if isValidSessionId(installId) &&
+        isValidPwaInstall(incoming(), installId) &&
+        incoming().createdAt == request.time;
+      allow update: if isValidSessionId(installId) &&
+        isValidPwaInstall(incoming(), installId) &&
+        incoming().installId == existing().installId &&
+        incoming().createdAt == existing().createdAt;
+      allow delete: if isAdmin() && isValidSessionId(installId);
+    }
+  }
+}

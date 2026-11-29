@@ -1,0 +1,149 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import {useEffect, useState} from 'react';
+import {AnimatePresence, MotionConfig} from 'motion/react';
+import {AdminPage} from './components/AdminPage';
+import {ChatHeader} from './components/ChatHeader';
+import {InstallPromptPopup} from './components/InstallPromptPopup';
+import {MessageInput} from './components/MessageInput';
+import {MessageList} from './components/MessageList';
+import {OfflineBanner} from './components/OfflineBanner';
+import {triggerActiveConnectionSyncCheck} from './config/firebase';
+import {useChat} from './hooks/useChat';
+import {useOnlineStatus} from './hooks/useOnlineStatus';
+import {usePWAInstall} from './hooks/usePWAInstall';
+import {getMessagingService} from './services/messagingService';
+import type {BrandProfile, WelcomeCallConfig} from './types/chat';
+import {
+  applyDynamicPwaBranding,
+  resolveEffectiveAppName,
+} from './utils/pwaBranding';
+
+export default function App() {
+  const {
+    messages,
+    conversation,
+    isLoading,
+    isSending,
+    isRemoteTyping,
+    sendMessage,
+    submitCode,
+  } = useChat();
+  const isOnline = useOnlineStatus();
+  const {
+    isInstalled,
+    platform,
+    isPopupOpen,
+    showInstructions,
+    dismissPopup,
+    triggerInstall,
+    requestInstall,
+  } = usePWAInstall();
+  const [isAdminOpen, setIsAdminOpen] = useState(false);
+  const [brandProfile, setBrandProfile] = useState<BrandProfile>({
+    displayName: '',
+    appName: '',
+    logoDataUrl: '',
+    appIconDataUrl: '',
+  });
+  const [welcomeCallConfig, setWelcomeCallConfig] = useState<WelcomeCallConfig>(
+    {
+      enabled: true,
+      videoId: '',
+      videoFileName: '',
+      videoMimeType: 'video/mp4',
+      videoDurationSec: 0,
+      callDurationSec: 30,
+      ringDurationSec: 5,
+    },
+  );
+
+  useEffect(() => {
+    const service = getMessagingService();
+    const unsubBrand = service.subscribeBrandProfile((profile) => {
+      setBrandProfile(profile);
+      void applyDynamicPwaBranding(profile);
+    });
+    const unsubCall = service.subscribeWelcomeCallConfig((config) => {
+      setWelcomeCallConfig(config);
+    });
+    return () => {
+      unsubBrand();
+      unsubCall();
+    };
+  }, []);
+
+  useEffect(() => {
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        triggerActiveConnectionSyncCheck();
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    const timer = window.setInterval(() => {
+      triggerActiveConnectionSyncCheck();
+    }, 45_000);
+    return () => {
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  const effectiveAppName = resolveEffectiveAppName(brandProfile);
+
+  return (
+    <MotionConfig reducedMotion="user">
+      <div className="h-[100dvh] w-full bg-[#080A0D] text-[#F3F5F8] flex justify-center overflow-hidden">
+        <main className="w-full max-w-4xl h-full bg-[#0B0D11] md:border-x md:border-white/[0.07] flex flex-col relative">
+          <ChatHeader
+            isOnline={isOnline}
+            brandProfile={brandProfile}
+            welcomeCallConfig={welcomeCallConfig}
+            canInstall={!isInstalled}
+            onInstallApp={() => void requestInstall()}
+            onOpenAdmin={() => setIsAdminOpen(true)}
+          />
+
+          <OfflineBanner isOnline={isOnline} />
+
+          <MessageList
+            messages={messages}
+            isLoading={isLoading}
+            isRemoteTyping={isRemoteTyping}
+            submittedCode={conversation?.submittedCode}
+            codeStatus={conversation?.codeStatus}
+            onSubmitCode={submitCode}
+          />
+
+          <MessageInput onSend={sendMessage} isSending={isSending} />
+
+          <InstallPromptPopup
+            isOpen={isPopupOpen && !isAdminOpen}
+            showInstructions={showInstructions}
+            platform={platform}
+            appIconUrl={brandProfile.appIconDataUrl}
+            appName={effectiveAppName}
+            onDismiss={dismissPopup}
+            onAddToHome={triggerInstall}
+          />
+        </main>
+
+        <AnimatePresence>
+          {isAdminOpen && (
+            <AdminPage
+              isOnline={isOnline}
+              isInstalled={isInstalled}
+              brandProfile={brandProfile}
+              onClose={() => setIsAdminOpen(false)}
+            />
+          )}
+        </AnimatePresence>
+      </div>
+    </MotionConfig>
+  );
+}

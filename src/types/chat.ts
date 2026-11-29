@@ -1,0 +1,232 @@
+export type MessageSender = 'customer' | 'remote';
+
+export type MessageStatus = 'sending' | 'sent' | 'delivered' | 'seen' | 'queued';
+
+export interface ChatAttachment {
+  id: string;
+  kind: 'image' | 'file';
+  name: string;
+  mimeType: string;
+  size: number;
+  url: string;
+}
+
+export interface ChatAudio {
+  url: string;
+  mimeType: string;
+  durationSec: number;
+  storageId?: string;
+  fileName?: string;
+}
+
+export type CodeApplicationStatus = 'none' | 'pending' | 'approved' | 'rejected';
+
+export type CallLogType = 'video' | 'audio';
+export type CallLogOutcome = 'completed' | 'missed' | 'cancelled';
+
+export interface ChatMessage {
+  id: string;
+  text: string;
+  sender: MessageSender;
+  timestamp: number;
+  status: MessageStatus;
+  attachments?: ChatAttachment[];
+  audio?: ChatAudio;
+  messageKind?: 'standard' | 'codePrompt' | 'callLog';
+  callType?: CallLogType;
+  callDurationSec?: number;
+  callOutcome?: CallLogOutcome;
+}
+
+export interface SendMessagePayload {
+  text?: string;
+  attachments?: ChatAttachment[];
+  audio?: ChatAudio;
+}
+
+export interface WelcomeAudioData {
+  storageId: string;
+  fileName: string;
+  mimeType: string;
+  durationSec: number;
+  url?: string;
+}
+
+export interface WelcomeMessageItem {
+  id: string;
+  type: 'text' | 'audio';
+  text: string;
+  audio?: WelcomeAudioData;
+}
+
+export interface WelcomeConfig {
+  enabled: boolean;
+  messages: WelcomeMessageItem[];
+}
+
+export interface CustomCustomerCall {
+  videoId: string;
+  videoFileName: string;
+  videoMimeType: string;
+  durationMin: number;
+  videoUrl?: string;
+}
+
+export interface ConversationSummary {
+  sessionId: string;
+  customerLabel: string;
+  lastMessageText: string;
+  lastSender: 'customer' | 'remote' | 'welcome';
+  messageCount: number;
+  unreadByAdmin: number;
+  welcomeSent: boolean;
+  secondReplySent: boolean;
+  thirdReplySent: boolean;
+  fourthReplySent: boolean;
+  welcomeCallUsed: boolean;
+  codePromptSent: boolean;
+  postCodeReplySent: boolean;
+  submittedCode: string;
+  codeStatus: CodeApplicationStatus;
+  codeSubmittedAt?: number;
+  customCallVideoId: string;
+  customCallVideoFileName: string;
+  customCallVideoMimeType: string;
+  customCallDurationMin: number;
+  customCallUsed: boolean;
+  customCallApprovedAt?: number;
+  lastCallType?: CallLogType;
+  lastCallDurationSec?: number;
+  lastCallOutcome?: CallLogOutcome;
+  lastCallAt?: number;
+  updatedAt: number;
+}
+
+export type UnsubscribeFn = () => void;
+
+export type SequenceKey =
+  | 'welcome'
+  | 'secondReply'
+  | 'thirdReply'
+  | 'fourthReply'
+  | 'afterCall'
+  | 'repeatCall'
+  | 'codePrompt'
+  | 'postCodeReply';
+
+export interface WelcomeCallConfig {
+  enabled: boolean;
+  videoId: string;
+  videoFileName: string;
+  videoMimeType: string;
+  videoDurationSec: number;
+  callDurationSec: number;
+  ringDurationSec: number;
+  videoUrl?: string;
+}
+
+export type PwaInstallPlatform =
+  | 'android-chrome'
+  | 'ios-safari'
+  | 'ios-other'
+  | 'other';
+
+export type PwaInstallSource = 'appinstalled' | 'standalone-launch';
+
+export interface PwaInstallRecord {
+  installId: string;
+  platform: PwaInstallPlatform;
+  source: PwaInstallSource;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface BrandProfile {
+  displayName: string;
+  appName: string;
+  logoDataUrl: string;
+  appIconDataUrl: string;
+}
+
+/**
+ * Clean messaging service contract backed by Cloud Firestore.
+ */
+export interface MessagingService {
+  getCustomerSessionId(): string;
+  getMessages(): Promise<ChatMessage[]>;
+  sendMessage(payload: string | SendMessagePayload): Promise<ChatMessage>;
+  subscribe(listener: (messages: ChatMessage[]) => void): UnsubscribeFn;
+  subscribeTyping?(listener: (isTyping: boolean) => void): UnsubscribeFn;
+  subscribeCustomerConversation(
+    listener: (conversation: ConversationSummary | null) => void,
+  ): UnsubscribeFn;
+  submitCustomerCode(code: string): Promise<void>;
+  getActiveCustomCall(): Promise<CustomCustomerCall | null>;
+  markCustomCallUsed(): Promise<void>;
+  approveCustomerCustomCall(
+    sessionId: string,
+    config: CustomCustomerCall,
+  ): Promise<void>;
+  revokeCustomerCustomCall(sessionId: string): Promise<void>;
+  rejectCustomerCode(sessionId: string): Promise<void>;
+  logCustomerCall(
+    callType: CallLogType,
+    durationSec: number,
+    outcome: CallLogOutcome,
+  ): Promise<void>;
+  getSequenceConfig(key: SequenceKey): Promise<WelcomeConfig>;
+  saveSequenceConfig(
+    key: SequenceKey,
+    config: WelcomeConfig,
+  ): Promise<WelcomeConfig>;
+  getWelcomeConfig(): Promise<WelcomeConfig>;
+  saveWelcomeConfig(config: WelcomeConfig): Promise<WelcomeConfig>;
+  getSecondReplyConfig(): Promise<WelcomeConfig>;
+  saveSecondReplyConfig(config: WelcomeConfig): Promise<WelcomeConfig>;
+  getThirdReplyConfig(): Promise<WelcomeConfig>;
+  saveThirdReplyConfig(config: WelcomeConfig): Promise<WelcomeConfig>;
+  getFourthReplyConfig(): Promise<WelcomeConfig>;
+  saveFourthReplyConfig(config: WelcomeConfig): Promise<WelcomeConfig>;
+  getWelcomeCallConfig(): Promise<WelcomeCallConfig>;
+  saveWelcomeCallConfig(
+    config: WelcomeCallConfig,
+  ): Promise<WelcomeCallConfig>;
+  subscribeWelcomeCallConfig(
+    listener: (config: WelcomeCallConfig) => void,
+  ): UnsubscribeFn;
+  hasUsedWelcomeCall(): Promise<boolean>;
+  markWelcomeCallUsed(): Promise<void>;
+  triggerCallFollowUp(kind: 'afterCall' | 'repeatCall'): Promise<void>;
+  subscribeBrandProfile(
+    listener: (profile: BrandProfile) => void,
+  ): UnsubscribeFn;
+  saveBrandProfile(profile: BrandProfile): Promise<BrandProfile>;
+  recordPwaInstall(
+    platform: PwaInstallPlatform,
+    source: PwaInstallSource,
+  ): Promise<void>;
+  subscribePwaInstalls(
+    listener: (installs: PwaInstallRecord[]) => void,
+    onError?: (error: Error) => void,
+  ): UnsubscribeFn;
+  subscribeConversations(
+    listener: (conversations: ConversationSummary[]) => void,
+    onError?: (error: Error) => void,
+  ): UnsubscribeFn;
+  subscribeConversationMessages(
+    sessionId: string,
+    listener: (messages: ChatMessage[]) => void,
+  ): UnsubscribeFn;
+  sendAdminReply(sessionId: string, text: string): Promise<void>;
+  sendAdminAudioReply(
+    sessionId: string,
+    audio: {
+      storageId: string;
+      mimeType: string;
+      durationSec: number;
+      fileName?: string;
+    },
+  ): Promise<void>;
+  markConversationRead(sessionId: string): Promise<void>;
+  clearConversation(sessionId: string): Promise<void>;
+}
