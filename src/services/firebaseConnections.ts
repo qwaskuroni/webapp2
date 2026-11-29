@@ -53,9 +53,27 @@ export interface ConnectionTestResult {
 }
 
 const REGISTRY_CACHE_KEY = 'chat_firebase_connections_registry_v1';
+const BASELINE_CONFIG_KEY = 'chat_firebase_build_baseline_v1';
 const ADMIN_EMAIL = 'gameghor45@gmail.com';
 
 let inMemoryActiveConfig: FirebaseConnectionProfile | null = null;
+
+function getBuildBaselineSignature(): string {
+  const dbId = defaultAppletConfig.firestoreDatabaseId?.trim() || '(default)';
+  return `${defaultAppletConfig.projectId}::${dbId}`;
+}
+
+export function clearCachedFirebaseConnectionConfig(): void {
+  inMemoryActiveConfig = null;
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.removeItem(REGISTRY_CACHE_KEY);
+      window.localStorage.removeItem(BASELINE_CONFIG_KEY);
+    }
+  } catch {
+    // Ignore storage removal errors
+  }
+}
 
 function buildDefaultConnections(): FirebaseConnectionsRegistry {
   const now = Date.now();
@@ -110,6 +128,13 @@ function buildDefaultConnections(): FirebaseConnectionsRegistry {
 export function loadCachedRegistry(): FirebaseConnectionsRegistry {
   try {
     if (typeof window !== 'undefined') {
+      const currentBaseline = getBuildBaselineSignature();
+      const recordedBaseline = window.localStorage.getItem(BASELINE_CONFIG_KEY);
+      if (recordedBaseline && recordedBaseline !== currentBaseline) {
+        window.localStorage.removeItem(REGISTRY_CACHE_KEY);
+      }
+      window.localStorage.setItem(BASELINE_CONFIG_KEY, currentBaseline);
+
       const raw = window.localStorage.getItem(REGISTRY_CACHE_KEY);
       if (raw) {
         const parsed = JSON.parse(raw) as FirebaseConnectionsRegistry;
@@ -135,6 +160,10 @@ export function saveCachedRegistry(registry: FirebaseConnectionsRegistry): void 
   inMemoryActiveConfig = registry.activeConfig;
   try {
     if (typeof window !== 'undefined') {
+      window.localStorage.setItem(
+        BASELINE_CONFIG_KEY,
+        getBuildBaselineSignature(),
+      );
       window.localStorage.setItem(REGISTRY_CACHE_KEY, JSON.stringify(registry));
     }
   } catch {

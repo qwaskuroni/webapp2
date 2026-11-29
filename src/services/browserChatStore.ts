@@ -3,8 +3,10 @@ import {getAudioUrl} from './mediaStorage';
 
 const SESSION_KEY = 'chat_customer_session_id_v1';
 const INSTALL_ID_KEY = 'chat_pwa_install_id_v1';
+const SESSION_PROJECT_PREFIX = 'chat_session_project_v1_';
 const CACHE_DB_NAME = 'chat_browser_store_v1';
 const MESSAGES_STORE = 'messages_cache';
+const ARCHIVE_STORE = 'archived_messages_cache';
 const OUTBOX_STORE = 'outbox_queue';
 const META_STORE = 'browser_meta';
 const SESSION_REGEX = /^[a-zA-Z0-9_-]{16,64}$/;
@@ -60,11 +62,14 @@ function openBrowserDb(): Promise<IDBDatabase | null> {
   }
   return new Promise((resolve) => {
     try {
-      const request = indexedDB.open(CACHE_DB_NAME, 1);
+      const request = indexedDB.open(CACHE_DB_NAME, 2);
       request.onupgradeneeded = () => {
         const db = request.result;
         if (!db.objectStoreNames.contains(MESSAGES_STORE)) {
           db.createObjectStore(MESSAGES_STORE);
+        }
+        if (!db.objectStoreNames.contains(ARCHIVE_STORE)) {
+          db.createObjectStore(ARCHIVE_STORE);
         }
         if (!db.objectStoreNames.contains(OUTBOX_STORE)) {
           db.createObjectStore(OUTBOX_STORE);
@@ -253,6 +258,27 @@ export async function saveCachedMessages(
   }
 }
 
+async function hydrateMessageMediaUrls(
+  raw: ChatMessage[],
+): Promise<ChatMessage[]> {
+  if (!raw || raw.length === 0) return [];
+  return Promise.all(
+    raw.map(async (msg) => {
+      if (msg.audio?.storageId && !msg.audio.url) {
+        const url = (await getAudioUrl(msg.audio.storageId)) ?? '';
+        return {
+          ...msg,
+          audio: {
+            ...msg.audio,
+            url,
+          },
+        };
+      }
+      return msg;
+    }),
+  );
+}
+
 export async function loadCachedMessages(
   sessionId: string,
 ): Promise<ChatMessage[]> {
@@ -275,24 +301,122 @@ export async function loadCachedMessages(
     }
   }
 
-  if (!raw || raw.length === 0) return [];
+  return hydrateMessageMediaUrls(raw ?? []);
+}
 
-  // Re-attach fresh blob URLs from IndexedDB for cached voice notes
-  return Promise.all(
-    raw.map(async (msg) => {
-      if (msg.audio?.storageId && !msg.audio.url) {
-        const url = (await getAudioUrl(msg.audio.storageId)) ?? '';
-        return {
-          ...msg,
-          audio: {
-            ...msg.audio,
-            url,
-          },
-        };
-      }
-      return msg;
-    }),
+export async function loadArchivedMessages(
+  sessionId: string,
+): Promise<ChatMessage[]> {
+  let raw: ChatMessage[] | null = await idbGet<ChatMessage[]>(
+    ARCHIVE_STORE,
+    sessionId,
   );
+
+  if (!raw) {
+    try {
+      const lsRaw = window.localStorage.getItem(`chat_archive_${sessionId}`);
+      if (lsRaw) {
+        const parsed = JSON.parse(lsRaw);
+        if (Array.isArray(parsed)) {
+          raw = parsed as ChatMessage[];
+        }
+      }
+    } catch {
+      raw = null;
+    }
+  }
+
+  return hydrateMessageMediaUrls(raw ?? []);
+}
+
+export async function appendArchivedMessages(
+  sessionId: string,
+  incoming: ChatMessage[],
+): Promise<void> {
+  if (!incoming || incoming.length === 0) return;
+
+  const existing = await loadArchivedMessages(sessionId);
+  const byId = new Map<string, ChatMessage>();
+
+  for (const msg of existing) {
+    byId.set(msg.id, msg);
+  }
+  for (const msg of incoming) {
+    if (!msg?.id) continue;
+    byId.set(msg.id, msg);
+  }
+
+  const merged = stripEphemeralBlobUrls(
+    Array.from(byId.values()).sort((a, b) => a.timestamp - b.timestamp),
+  );
+
+  await idbSet(ARCHIVE_STORE, sessionId, merged);
+
+  try {
+    const compact = merged.slice(-200);
+    window.localStorage.setItem(
+      `chat_archive_${sessionId}`,
+      JSON.stringify(compact),
+    );
+  } catch {
+    // Ignore localStorage quota errors when archived images are stored in IndexedDB
+  }
+}
+
+export async function getRecordedSessionProject(
+  sessionId: string,
+): Promise<string | null> {
+  try {
+    const fromLocal = window.localStorage.getItem(
+      `${SESSION_PROJECT_PREFIX}${sessionId}`,
+    );
+    if (fromLocal) return fromLocal;
+  } catch {
+    // Ignore localStorage read failure
+  }
+
+  const fromIdb = await idbGet<string>(
+    META_STORE,
+    `${SESSION_PROJECT_PREFIX}${sessionId}`,
+  );
+  return typeof fromIdb === 'string' && fromIdb ? fromIdb : null;
+}
+
+export async function setRecordedSessionProject(
+  sessionId: string,
+  projectId: string,
+): Promise<void> {
+  if (!projectId) return;
+  try {
+    window.localStorage.setItem(
+      `${SESSION_PROJECT_PREFIX}${sessionId}`,
+      projectId,
+    );
+  } catch {
+    // Ignore localStorage quota errors
+  }
+  await idbSet(META_STORE, `${SESSION_PROJECT_PREFIX}${sessionId}`, projectId);
+}
+
+/**
+ * If the active Firebase project changed since this customer last connected,
+ * preserve all cached chat messages in the persistent archive before syncing
+ * the fresh Firestore stream for the new project.
+ */
+export async function syncSessionFirebaseProject(
+  sessionId: string,
+  activeProjectId: string,
+): Promise<void> {
+  if (!activeProjectId) return;
+  const previousProjectId = await getRecordedSessionProject(sessionId);
+  if (previousProjectId && previousProjectId !== activeProjectId) {
+    const previousMessages = await loadCachedMessages(sessionId);
+    if (previousMessages.length > 0) {
+      await appendArchivedMessages(sessionId, previousMessages);
+      await saveCachedMessages(sessionId, []);
+    }
+    await setRecordedSessionProject(sessionId, activeProjectId);
+  }
 }
 
 export async function loadOutboxQueue(

@@ -5,16 +5,20 @@ import {
   type User,
 } from 'firebase/auth';
 import {
+  clearIndexedDbPersistence,
   doc,
   getDocFromServer,
   getFirestore,
   initializeFirestore,
   persistentLocalCache,
   persistentMultipleTabManager,
+  terminate,
   type Firestore,
 } from 'firebase/firestore';
 import {
+  bootstrapFirebaseConfig,
   checkRemoteActiveConnectionChanged,
+  clearCachedFirebaseConnectionConfig,
   getBootstrappedFirebaseConfig,
 } from '../services/firebaseConnections';
 
@@ -98,6 +102,118 @@ export function triggerActiveConnectionSyncCheck(): void {
     .finally(() => {
       failoverCheckInFlight = false;
     });
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
+  return Promise.race([
+    promise,
+    new Promise<undefined>((resolve) => {
+      window.setTimeout(() => resolve(undefined), ms);
+    }),
+  ]);
+}
+
+/**
+ * Clears stale Firebase configuration, Firestore local SDK cache, branding/call
+ * caches, and Service Worker HTTP caches, then reloads cleanly from the network.
+ * Preserves all customer chat history, session identity, outbox queue, and audio blobs.
+ */
+export async function performFullSystemRefresh(): Promise<void> {
+  if (typeof window === 'undefined') return;
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    triggerActiveConnectionSyncCheck();
+    return;
+  }
+
+  clearCachedFirebaseConnectionConfig();
+  try {
+    window.localStorage.removeItem('chat_brand_profile_v1');
+    window.localStorage.removeItem('chat_welcome_call_config_v1');
+  } catch {
+    // Ignore localStorage cleanup errors
+  }
+
+  // Close active Firestore connections and clear only Firestore SDK's own local cache
+  await withTimeout(terminate(db).catch(() => {}), 1000);
+  await withTimeout(clearIndexedDbPersistence(db).catch(() => {}), 1000);
+
+  if (
+    typeof indexedDB !== 'undefined' &&
+    typeof indexedDB.databases === 'function'
+  ) {
+    try {
+      const dbs = await withTimeout(indexedDB.databases(), 1000);
+      if (Array.isArray(dbs)) {
+        const firestoreDbDeletions = dbs
+          .map((d) => d.name)
+          .filter(
+            (name): name is string =>
+              typeof name === 'string' && name.startsWith('firestore/'),
+          )
+          .map(
+            (name) =>
+              new Promise<void>((resolve) => {
+                let done = false;
+                const finish = () => {
+                  if (done) return;
+                  done = true;
+                  resolve();
+                };
+                window.setTimeout(finish, 800);
+                try {
+                  const req = indexedDB.deleteDatabase(name);
+                  req.onsuccess = finish;
+                  req.onerror = finish;
+                  req.onblocked = finish;
+                } catch {
+                  finish();
+                }
+              }),
+          );
+        await Promise.all(firestoreDbDeletions);
+      }
+    } catch {
+      // Ignore IndexedDB enumeration failures
+    }
+  }
+
+  // Clear PWA Cache Storage & unregister stale Service Workers so fresh bundle + config load
+  if ('caches' in window) {
+    try {
+      const keys = await withTimeout(window.caches.keys(), 1000);
+      if (Array.isArray(keys)) {
+        await Promise.all(
+          keys.map((key) => window.caches.delete(key).catch(() => false)),
+        );
+      }
+    } catch {
+      // Ignore cache deletion errors
+    }
+  }
+
+  if ('serviceWorker' in navigator) {
+    try {
+      const regs = await withTimeout(
+        navigator.serviceWorker.getRegistrations(),
+        1000,
+      );
+      if (Array.isArray(regs)) {
+        await Promise.all(
+          regs.map((reg) => reg.unregister().catch(() => false)),
+        );
+      }
+    } catch {
+      // Ignore service worker unregister errors
+    }
+  }
+
+  // Warm up fresh server config before reloading (no-op on pure static hosting)
+  await withTimeout(bootstrapFirebaseConfig().catch(() => undefined), 1200);
+
+  const nextUrl = new URL(window.location.href);
+  nextUrl.searchParams.set('_r', Date.now().toString(36));
+  window.location.replace(nextUrl.toString());
 }
 
 export function handleFirestoreError(

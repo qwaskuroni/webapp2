@@ -15,6 +15,16 @@ if ('serviceWorker' in navigator) {
 }
 
 async function startApp(): Promise<void> {
+  if (typeof window !== 'undefined' && window.location.search.includes('_r=')) {
+    try {
+      const cleaned = new URL(window.location.href);
+      cleaned.searchParams.delete('_r');
+      window.history.replaceState({}, '', cleaned.toString());
+    } catch {
+      // Ignore history replace errors
+    }
+  }
+
   await bootstrapFirebaseConfig();
   const {default: App} = await import('./App.tsx');
 

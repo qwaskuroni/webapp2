@@ -11,7 +11,10 @@ import {InstallPromptPopup} from './components/InstallPromptPopup';
 import {MessageInput} from './components/MessageInput';
 import {MessageList} from './components/MessageList';
 import {OfflineBanner} from './components/OfflineBanner';
-import {triggerActiveConnectionSyncCheck} from './config/firebase';
+import {
+  performFullSystemRefresh,
+  triggerActiveConnectionSyncCheck,
+} from './config/firebase';
 import {useChat} from './hooks/useChat';
 import {useOnlineStatus} from './hooks/useOnlineStatus';
 import {usePWAInstall} from './hooks/usePWAInstall';
@@ -106,6 +109,7 @@ export default function App() {
             welcomeCallConfig={welcomeCallConfig}
             canInstall={!isInstalled}
             onInstallApp={() => void requestInstall()}
+            onRefreshSystem={performFullSystemRefresh}
             onOpenAdmin={() => setIsAdminOpen(true)}
           />
 

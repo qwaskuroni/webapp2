@@ -5,6 +5,7 @@ import {
   MicOff,
   Phone,
   PhoneOff,
+  RefreshCw,
   User,
   Video,
   Volume2,
@@ -22,6 +23,7 @@ interface ChatHeaderProps {
   welcomeCallConfig: WelcomeCallConfig;
   canInstall?: boolean;
   onInstallApp?: () => void;
+  onRefreshSystem?: () => Promise<void> | void;
   onOpenAdmin: () => void;
 }
 
@@ -44,10 +46,12 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   welcomeCallConfig,
   canInstall = false,
   onInstallApp,
+  onRefreshSystem,
   onOpenAdmin,
 }) => {
   const [holdProgress, setHoldProgress] = useState<number>(0);
   const [isPreviewOpen, setIsPreviewOpen] = useState<boolean>(false);
+  const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
 
   const [activeCall, setActiveCall] = useState<ActiveCallType>(null);
   const [callPhase, setCallPhase] = useState<CallPhase>('ringing');
@@ -635,7 +639,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
             </div>
           </div>
 
-          {/* Install App (when not installed) + Video Call & Audio Call Icons */}
+          {/* Install App (when not installed) + System Refresh + Video Call & Audio Call Icons */}
           <div className="flex items-center gap-0.5 sm:gap-1 -mr-2 shrink-0">
             {canInstall && onInstallApp && (
               <button
@@ -646,6 +650,29 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
                 className="min-h-[44px] min-w-[40px] sm:min-w-[44px] flex items-center justify-center rounded-full text-emerald-400 hover:text-emerald-300 hover:bg-emerald-500/12 active:scale-[0.95] transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/70"
               >
                 <Download className="w-[19px] h-[19px] stroke-[2]" />
+              </button>
+            )}
+
+            {onRefreshSystem && (
+              <button
+                type="button"
+                disabled={isRefreshing}
+                onClick={() => {
+                  if (isRefreshing) return;
+                  setIsRefreshing(true);
+                  void Promise.resolve(onRefreshSystem()).finally(() => {
+                    window.setTimeout(() => setIsRefreshing(false), 700);
+                  });
+                }}
+                aria-label="Refresh connection and sync data"
+                title="Refresh connection & sync data"
+                className="min-h-[44px] min-w-[40px] sm:min-w-[44px] flex items-center justify-center rounded-full text-[#E5E7EB] hover:text-white hover:bg-white/[0.08] active:scale-[0.95] disabled:opacity-60 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/70"
+              >
+                <RefreshCw
+                  className={`w-[18px] h-[18px] stroke-[1.9] ${
+                    isRefreshing ? 'animate-spin text-emerald-400' : ''
+                  }`}
+                />
               </button>
             )}
 

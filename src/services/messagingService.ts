@@ -19,6 +19,7 @@ import {
 } from 'firebase/firestore';
 import {
   OperationType,
+  activeFirebaseConfig,
   db,
   handleFirestoreError,
 } from '../config/firebase';
@@ -54,15 +55,20 @@ import {
 } from './firebaseMedia';
 import {getAudioBlob, getMediaBlob} from './mediaStorage';
 import {
+  appendArchivedMessages,
   enqueueOutboxMessage,
   getOrCreateBrowserSessionId,
   getOrCreatePwaInstallId,
+  getRecordedSessionProject,
+  loadArchivedMessages,
   loadCachedMessages,
   loadOutboxQueue,
   outboxItemsToChatMessages,
   recoverIndexedDbSessionId,
   removeOutboxMessage,
   saveCachedMessages,
+  setRecordedSessionProject,
+  syncSessionFirebaseProject,
   type QueuedOutgoingMessage,
 } from './browserChatStore';
 
@@ -450,9 +456,22 @@ class FirebaseMessagingService implements MessagingService {
 
   private async emitCustomerMessages(): Promise<void> {
     if (this.customerListeners.size === 0) return;
-    const queue = await loadOutboxQueue(this.sessionId);
+    const [archived, queue] = await Promise.all([
+      loadArchivedMessages(this.sessionId),
+      loadOutboxQueue(this.sessionId),
+    ]);
     const queuedMsgs = await outboxItemsToChatMessages(queue);
-    const combined = [...this.syncedMessages, ...queuedMsgs].sort(
+    const byId = new Map<string, ChatMessage>();
+    for (const msg of archived) {
+      byId.set(msg.id, msg);
+    }
+    for (const msg of this.syncedMessages) {
+      byId.set(msg.id, msg);
+    }
+    for (const msg of queuedMsgs) {
+      byId.set(msg.id, msg);
+    }
+    const combined = Array.from(byId.values()).sort(
       (a, b) => a.timestamp - b.timestamp,
     );
     this.customerListeners.forEach((cb) => cb(combined));
@@ -461,19 +480,39 @@ class FirebaseMessagingService implements MessagingService {
   async getMessages(): Promise<ChatMessage[]> {
     const path = `conversations/${this.sessionId}/messages`;
     try {
+      await syncSessionFirebaseProject(
+        this.sessionId,
+        activeFirebaseConfig.projectId,
+      );
       const q = query(collection(db, path), orderBy('createdAt', 'asc'));
       const snap = await getDocs(q);
       const mapped = await mapSnapshotToMessages(snap);
       await saveCachedMessages(this.sessionId, mapped);
-      const queue = await loadOutboxQueue(this.sessionId);
+      const [archived, queue] = await Promise.all([
+        loadArchivedMessages(this.sessionId),
+        loadOutboxQueue(this.sessionId),
+      ]);
       const queuedMsgs = await outboxItemsToChatMessages(queue);
-      return [...mapped, ...queuedMsgs];
+      const byId = new Map<string, ChatMessage>();
+      for (const msg of archived) byId.set(msg.id, msg);
+      for (const msg of mapped) byId.set(msg.id, msg);
+      for (const msg of queuedMsgs) byId.set(msg.id, msg);
+      return Array.from(byId.values()).sort((a, b) => a.timestamp - b.timestamp);
     } catch (error) {
       if (isNetworkUnavailableError(error)) {
-        const cached = await loadCachedMessages(this.sessionId);
-        const queue = await loadOutboxQueue(this.sessionId);
+        const [archived, cached, queue] = await Promise.all([
+          loadArchivedMessages(this.sessionId),
+          loadCachedMessages(this.sessionId),
+          loadOutboxQueue(this.sessionId),
+        ]);
         const queuedMsgs = await outboxItemsToChatMessages(queue);
-        return [...cached, ...queuedMsgs];
+        const byId = new Map<string, ChatMessage>();
+        for (const msg of archived) byId.set(msg.id, msg);
+        for (const msg of cached) byId.set(msg.id, msg);
+        for (const msg of queuedMsgs) byId.set(msg.id, msg);
+        return Array.from(byId.values()).sort(
+          (a, b) => a.timestamp - b.timestamp,
+        );
       }
       handleFirestoreError(error, OperationType.GET, path);
     }
@@ -504,6 +543,13 @@ class FirebaseMessagingService implements MessagingService {
 
       if (!active) return;
 
+      // Preserve messages from any previous Firebase project in the persistent archive
+      await syncSessionFirebaseProject(
+        this.sessionId,
+        activeFirebaseConfig.projectId,
+      );
+      if (!active) return;
+
       // Immediately hydrate browser-cached history + queued messages (even if offline)
       const hydrated = await loadCachedMessages(this.sessionId);
       if (!active) return;
@@ -522,6 +568,41 @@ class FirebaseMessagingService implements MessagingService {
           void mapSnapshotToMessages(snap).then(async (mapped) => {
             if (!active || gen !== snapshotGen) return;
             if (mapped.length > 0 || !snap.metadata.fromCache) {
+              if (
+                mapped.length === 0 &&
+                !snap.metadata.fromCache &&
+                this.syncedMessages.length > 0
+              ) {
+                const recordedProject = await getRecordedSessionProject(
+                  this.sessionId,
+                );
+                if (!recordedProject) {
+                  try {
+                    const convSnap = await getDocFromServer(
+                      doc(db, 'conversations', this.sessionId),
+                    );
+                    if (!convSnap.exists()) {
+                      await appendArchivedMessages(
+                        this.sessionId,
+                        this.syncedMessages,
+                      );
+                    }
+                  } catch {
+                    await appendArchivedMessages(
+                      this.sessionId,
+                      this.syncedMessages,
+                    );
+                  }
+                }
+              }
+
+              if (!snap.metadata.fromCache) {
+                await setRecordedSessionProject(
+                  this.sessionId,
+                  activeFirebaseConfig.projectId,
+                );
+              }
+
               this.syncedMessages = mapped;
               await saveCachedMessages(this.sessionId, mapped);
             }
@@ -944,6 +1025,10 @@ class FirebaseMessagingService implements MessagingService {
 
         batch.set(msgRef, msgPayload);
         await batch.commit();
+        void setRecordedSessionProject(
+          this.sessionId,
+          activeFirebaseConfig.projectId,
+        );
 
         if (triggerKey) {
           const reservationId = createSafeId('seqres');
