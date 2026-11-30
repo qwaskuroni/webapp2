@@ -13,6 +13,7 @@ import {
 import {AnimatePresence, motion} from 'motion/react';
 import {saveAudioBlob} from '../services/mediaStorage';
 import type {ChatAttachment, SendMessagePayload} from '../types/chat';
+import {unlockNotificationAudio} from '../utils/liveNotifications';
 
 interface MessageInputProps {
   onSend: (payload: SendMessagePayload) => Promise<boolean>;
@@ -263,6 +264,7 @@ export const MessageInput: React.FC<MessageInputProps> = ({
   };
 
   const finishAndSendVoiceRecording = () => {
+    unlockNotificationAudio();
     shouldSendRecordingRef.current = true;
     if (
       mediaRecorderRef.current &&
@@ -275,6 +277,7 @@ export const MessageInput: React.FC<MessageInputProps> = ({
   };
 
   const submitMessage = useCallback(async () => {
+    unlockNotificationAudio();
     if (isRecording) {
       finishAndSendVoiceRecording();
       return;

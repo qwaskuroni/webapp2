@@ -194,6 +194,7 @@ export interface MessagingService {
   subscribeWelcomeCallConfig(
     listener: (config: WelcomeCallConfig) => void,
   ): UnsubscribeFn;
+  hasCompletedFourReplies(): Promise<boolean>;
   hasUsedWelcomeCall(): Promise<boolean>;
   markWelcomeCallUsed(): Promise<void>;
   triggerCallFollowUp(kind: 'afterCall' | 'repeatCall'): Promise<void>;

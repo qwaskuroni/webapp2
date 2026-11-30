@@ -8,6 +8,7 @@ import {AnimatePresence, MotionConfig} from 'motion/react';
 import {AdminPage} from './components/AdminPage';
 import {ChatHeader} from './components/ChatHeader';
 import {InstallPromptPopup} from './components/InstallPromptPopup';
+import {LiveNotificationBanner} from './components/LiveNotificationBanner';
 import {MessageInput} from './components/MessageInput';
 import {MessageList} from './components/MessageList';
 import {OfflineBanner} from './components/OfflineBanner';
@@ -16,6 +17,7 @@ import {
   triggerActiveConnectionSyncCheck,
 } from './config/firebase';
 import {useChat} from './hooks/useChat';
+import {useLiveNotifications} from './hooks/useLiveNotifications';
 import {useOnlineStatus} from './hooks/useOnlineStatus';
 import {usePWAInstall} from './hooks/usePWAInstall';
 import {getMessagingService} from './services/messagingService';
@@ -24,6 +26,10 @@ import {
   applyDynamicPwaBranding,
   resolveEffectiveAppName,
 } from './utils/pwaBranding';
+import {
+  resolveSiteNotificationImage,
+  resolveSiteNotificationTitle,
+} from './utils/liveNotifications';
 
 export default function App() {
   const {
@@ -97,7 +103,30 @@ export default function App() {
     };
   }, []);
 
+  const {
+    showPermissionDialog,
+    activeToast,
+    dismissToast,
+    allowNotificationsFromPrompt,
+    dismissPermissionDialog,
+  } = useLiveNotifications({
+    messages,
+    isLoading,
+    brandProfile,
+    isAdminOpen,
+  });
+
   const effectiveAppName = resolveEffectiveAppName(brandProfile);
+  const siteNotificationImage = resolveSiteNotificationImage(brandProfile);
+  const siteNotificationTitle = resolveSiteNotificationTitle(brandProfile);
+
+  const handleNotificationToastClick = () => {
+    dismissToast();
+    const logEl = document.querySelector('[role="log"]');
+    if (logEl) {
+      logEl.scrollTo({top: logEl.scrollHeight, behavior: 'smooth'});
+    }
+  };
 
   return (
     <MotionConfig reducedMotion="user">
@@ -107,6 +136,7 @@ export default function App() {
             isOnline={isOnline}
             brandProfile={brandProfile}
             welcomeCallConfig={welcomeCallConfig}
+            conversation={conversation}
             canInstall={!isInstalled}
             onInstallApp={() => void requestInstall()}
             onRefreshSystem={performFullSystemRefresh}
@@ -114,6 +144,17 @@ export default function App() {
           />
 
           <OfflineBanner isOnline={isOnline} />
+
+          <LiveNotificationBanner
+            toast={activeToast}
+            showPermissionDialog={showPermissionDialog}
+            siteImageUrl={siteNotificationImage}
+            siteName={siteNotificationTitle}
+            onDismissToast={dismissToast}
+            onClickToast={handleNotificationToastClick}
+            onAllowNotifications={() => void allowNotificationsFromPrompt()}
+            onDismissPermissionDialog={dismissPermissionDialog}
+          />
 
           <MessageList
             messages={messages}
@@ -127,7 +168,7 @@ export default function App() {
           <MessageInput onSend={sendMessage} isSending={isSending} />
 
           <InstallPromptPopup
-            isOpen={isPopupOpen && !isAdminOpen}
+            isOpen={isPopupOpen && !isAdminOpen && !showPermissionDialog}
             showInstructions={showInstructions}
             platform={platform}
             appIconUrl={brandProfile.appIconDataUrl}

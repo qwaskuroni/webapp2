@@ -76,6 +76,7 @@ const BRAND_CACHE_KEY = 'chat_brand_profile_v1';
 const WELCOME_CALL_CACHE_KEY = 'chat_welcome_call_config_v1';
 const WELCOME_CALL_USED_PREFIX = 'chat_welcome_call_used_v1_';
 const PENDING_REPLIES_PREFIX = 'chat_pending_replies_v1_';
+const PENDING_STAGE_PREFIX = 'chat_pending_stage_v1_';
 const PWA_INSTALL_SYNCED_PREFIX = 'chat_pwa_install_synced_v1_';
 
 const STAGE_COMPLETED_FIELD_MAP: Partial<Record<SequenceKey, string>> = {
@@ -118,6 +119,45 @@ function savePendingReplies(
       window.localStorage.removeItem(key);
     } else {
       window.localStorage.setItem(key, JSON.stringify(items));
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function loadPendingStage(sessionId: string): SequenceKey | null {
+  try {
+    const raw = window.localStorage.getItem(
+      `${PENDING_STAGE_PREFIX}${sessionId}`,
+    );
+    if (
+      raw === 'welcome' ||
+      raw === 'secondReply' ||
+      raw === 'thirdReply' ||
+      raw === 'fourthReply' ||
+      raw === 'afterCall' ||
+      raw === 'repeatCall' ||
+      raw === 'codePrompt' ||
+      raw === 'postCodeReply'
+    ) {
+      return raw;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function savePendingStage(
+  sessionId: string,
+  stage: SequenceKey | null,
+): void {
+  try {
+    const key = `${PENDING_STAGE_PREFIX}${sessionId}`;
+    if (!stage) {
+      window.localStorage.removeItem(key);
+    } else {
+      window.localStorage.setItem(key, stage);
     }
   } catch {
     // Ignore storage quota errors
@@ -392,7 +432,8 @@ class FirebaseMessagingService implements MessagingService {
     return (
       this.activeSequenceReservations.size > 0 ||
       this.activeSequenceCount > 0 ||
-      loadPendingReplies(sessionId).length > 0
+      loadPendingReplies(sessionId).length > 0 ||
+      loadPendingStage(sessionId) !== null
     );
   }
 
@@ -982,20 +1023,17 @@ class FirebaseMessagingService implements MessagingService {
             }
           }
 
-          batch.update(convRef, {
+          const convUpdate: Record<string, unknown> = {
             lastMessageText: previewText.slice(0, 500),
             lastSender: 'customer',
             messageCount: increment(1),
             unreadByAdmin: increment(1),
-            welcomeSent: wasWelcomeSent,
-            secondReplySent: wasSecondSent,
-            thirdReplySent: wasThirdSent,
-            fourthReplySent: wasFourthSent,
-            welcomeCallUsed: welcomeCallCompleted,
-            codePromptSent: wasCodePromptSent,
-            postCodeReplySent: wasPostCodeReplySent,
             updatedAt: serverTimestamp(),
-          });
+          };
+          if (welcomeCallCompleted && !existingData.welcomeCallUsed) {
+            convUpdate.welcomeCallUsed = true;
+          }
+          batch.update(convRef, convUpdate);
         }
 
         const msgPayload: Record<string, unknown> = {
@@ -1031,9 +1069,17 @@ class FirebaseMessagingService implements MessagingService {
         );
 
         if (triggerKey) {
+          savePendingStage(this.sessionId, triggerKey);
           const reservationId = createSafeId('seqres');
           this.activeSequenceReservations.add(reservationId);
           void this.triggerSequence(this.sessionId, triggerKey, reservationId);
+        } else if (
+          (loadPendingReplies(this.sessionId).length > 0 ||
+            loadPendingStage(this.sessionId) !== null) &&
+          !this.isResumingPending &&
+          this.activeSequenceCount === 0
+        ) {
+          void this.resumePendingReplies();
         }
       } catch (error) {
         if (isNetworkUnavailableError(error)) {
@@ -1212,7 +1258,28 @@ class FirebaseMessagingService implements MessagingService {
     if (this.isResumingPending) return;
     const sessionId = this.sessionId;
     const pending = loadPendingReplies(sessionId);
-    if (pending.length === 0) return;
+    let pendingStage = loadPendingStage(sessionId);
+
+    if (pending.length === 0 && !pendingStage) {
+      try {
+        const convSnap = await getDocFromServer(
+          doc(db, 'conversations', sessionId),
+        );
+        if (
+          convSnap.exists() &&
+          convSnap.data().messageCount > 0 &&
+          convSnap.data().welcomeSent !== true &&
+          !convSnap.data().lastCallAt
+        ) {
+          pendingStage = 'welcome';
+          savePendingStage(sessionId, 'welcome');
+        }
+      } catch {
+        // Ignore network check failures
+      }
+    }
+
+    if (pending.length === 0 && !pendingStage) return;
 
     this.isResumingPending = true;
     const epoch = this.sequenceEpoch;
@@ -1220,17 +1287,24 @@ class FirebaseMessagingService implements MessagingService {
     this.activeSequenceReservations.add(reservationId);
     this.activeSequenceCount += 1;
 
+    let stageToTriggerAfter: SequenceKey | null = null;
+
     const task = this.sequenceQueue.then(async () => {
       try {
         while (this.sequenceEpoch === epoch) {
-          const queue = loadPendingReplies(sessionId);
-          if (queue.length === 0) break;
+          const rawQueue = loadPendingReplies(sessionId);
+          if (rawQueue.length === 0) break;
           if (typeof navigator !== 'undefined' && !navigator.onLine) break;
 
-          const entry = queue[0];
-          const isFinalItemForKey = !queue
-            .slice(1)
-            .some((x) => x.key === entry.key);
+          // Always finish any remaining 'welcome' items before any other stage
+          const welcomeIdx = rawQueue.findIndex((x) => x.key === 'welcome');
+          const entry = welcomeIdx >= 0 ? rawQueue[welcomeIdx] : rawQueue[0];
+          const remainingWithoutEntry = rawQueue.filter(
+            (x) => x.id !== entry.id,
+          );
+          const isFinalItemForKey = !remainingWithoutEntry.some(
+            (x) => x.key === entry.key,
+          );
 
           this.setRemoteTyping(true);
           const delayMs = entry.item.type === 'audio' ? 5000 : 2000;
@@ -1252,10 +1326,21 @@ class FirebaseMessagingService implements MessagingService {
           );
           savePendingReplies(sessionId, after);
         }
+
+        if (
+          this.sequenceEpoch === epoch &&
+          loadPendingReplies(sessionId).length === 0
+        ) {
+          const stage = loadPendingStage(sessionId);
+          if (stage) {
+            stageToTriggerAfter = stage;
+          }
+        }
       } catch {
         if (
           this.sequenceEpoch === epoch &&
-          loadPendingReplies(sessionId).length > 0 &&
+          (loadPendingReplies(sessionId).length > 0 ||
+            loadPendingStage(sessionId) !== null) &&
           (typeof navigator === 'undefined' || navigator.onLine)
         ) {
           this.schedulePendingResume(4000);
@@ -1272,6 +1357,10 @@ class FirebaseMessagingService implements MessagingService {
 
     this.sequenceQueue = task.catch(() => {});
     await task;
+
+    if (stageToTriggerAfter && this.sequenceEpoch === epoch) {
+      await this.triggerSequence(sessionId, stageToTriggerAfter);
+    }
   }
 
   private async triggerSequence(
@@ -1296,14 +1385,36 @@ class FirebaseMessagingService implements MessagingService {
     };
 
     const task = this.sequenceQueue.then(async () => {
+      let effectiveKey: SequenceKey = key;
       try {
         if (this.sequenceEpoch !== epoch) return;
 
-        const config = await this.getSequenceConfig(key, false);
+        // Mandatory 1st welcome guard: never allow 2nd/3rd/4th/code follow-ups before welcome completes
+        const requiresWelcomeFirst =
+          effectiveKey === 'secondReply' ||
+          effectiveKey === 'thirdReply' ||
+          effectiveKey === 'fourthReply' ||
+          effectiveKey === 'codePrompt' ||
+          effectiveKey === 'postCodeReply';
+        if (requiresWelcomeFirst) {
+          try {
+            const convSnap = await getDocFromServer(
+              doc(db, 'conversations', sessionId),
+            );
+            if (convSnap.exists() && convSnap.data().welcomeSent !== true) {
+              effectiveKey = 'welcome';
+            }
+          } catch {
+            // Proceed if server check unavailable
+          }
+        }
+
+        const config = await this.getSequenceConfig(effectiveKey, false);
         if (this.sequenceEpoch !== epoch) return;
 
         if (!config.enabled) {
-          await this.markStageCompleted(sessionId, key);
+          await this.markStageCompleted(sessionId, effectiveKey);
+          savePendingStage(sessionId, null);
           return;
         }
 
@@ -1313,7 +1424,7 @@ class FirebaseMessagingService implements MessagingService {
             : item.text.trim().length > 0,
         );
 
-        if (key === 'codePrompt' && itemsToSend.length === 0) {
+        if (effectiveKey === 'codePrompt' && itemsToSend.length === 0) {
           itemsToSend = [
             {
               id: 'default_code_prompt',
@@ -1324,11 +1435,12 @@ class FirebaseMessagingService implements MessagingService {
         }
 
         if (itemsToSend.length === 0) {
-          await this.markStageCompleted(sessionId, key);
+          await this.markStageCompleted(sessionId, effectiveKey);
+          savePendingStage(sessionId, null);
           return;
         }
 
-        if (key === 'afterCall' || key === 'repeatCall') {
+        if (effectiveKey === 'afterCall' || effectiveKey === 'repeatCall') {
           await this.ensureConversationDoc();
           if (this.sequenceEpoch !== epoch) return;
         }
@@ -1336,7 +1448,9 @@ class FirebaseMessagingService implements MessagingService {
         const newEntries: PendingReplyItem[] = itemsToSend.map((item, i) => {
           const isLastItem = i === itemsToSend.length - 1;
           const messageKind =
-            key === 'codePrompt' && isLastItem ? 'codePrompt' : undefined;
+            effectiveKey === 'codePrompt' && isLastItem
+              ? 'codePrompt'
+              : undefined;
           const sanitizedAudio =
             item.type === 'audio' && item.audio
               ? {
@@ -1348,8 +1462,8 @@ class FirebaseMessagingService implements MessagingService {
               : undefined;
           return {
             id: createSafeId('pend'),
-            msgId: createSafeId(idPrefixMap[key]),
-            key,
+            msgId: createSafeId(idPrefixMap[effectiveKey]),
+            key: effectiveKey,
             item: {
               id: item.id,
               type: item.type,
@@ -1362,6 +1476,7 @@ class FirebaseMessagingService implements MessagingService {
 
         const mergedPending = [...loadPendingReplies(sessionId), ...newEntries];
         savePendingReplies(sessionId, mergedPending);
+        savePendingStage(sessionId, null);
 
         for (let i = 0; i < newEntries.length; i++) {
           if (this.sequenceEpoch !== epoch) break;
@@ -1391,10 +1506,11 @@ class FirebaseMessagingService implements MessagingService {
       } catch {
         if (
           this.sequenceEpoch === epoch &&
-          loadPendingReplies(sessionId).length > 0 &&
+          (loadPendingReplies(sessionId).length > 0 ||
+            loadPendingStage(sessionId) !== null) &&
           (typeof navigator === 'undefined' || navigator.onLine)
         ) {
-          this.schedulePendingResume(4000);
+          this.schedulePendingResume(3000);
         }
       } finally {
         this.activeSequenceReservations.delete(reservationId);
@@ -1539,6 +1655,7 @@ class FirebaseMessagingService implements MessagingService {
       this.setRemoteTyping(false);
     }
     savePendingReplies(sessionId, []);
+    savePendingStage(sessionId, null);
 
     const messagesPath = `conversations/${sessionId}/messages`;
     try {
@@ -1575,6 +1692,9 @@ class FirebaseMessagingService implements MessagingService {
         }
         settingsSnap = await getDoc(settingsRef);
         itemsSnap = await getDocs(itemsQuery);
+        if (!settingsSnap.exists() && itemsSnap.empty) {
+          throw serverErr;
+        }
       }
 
       const enabled =
@@ -1912,6 +2032,31 @@ class FirebaseMessagingService implements MessagingService {
       active = false;
       unsub();
     };
+  }
+
+  async hasCompletedFourReplies(): Promise<boolean> {
+    const convRef = doc(db, 'conversations', this.sessionId);
+    try {
+      let snap;
+      try {
+        snap = await getDocFromServer(convRef);
+      } catch (serverErr) {
+        if (!isNetworkUnavailableError(serverErr)) {
+          throw serverErr;
+        }
+        snap = await getDoc(convRef);
+      }
+      if (!snap.exists()) return false;
+      const d = snap.data();
+      return Boolean(
+        d.welcomeSent &&
+          d.secondReplySent &&
+          d.thirdReplySent &&
+          d.fourthReplySent,
+      );
+    } catch {
+      return false;
+    }
   }
 
   async hasUsedWelcomeCall(): Promise<boolean> {

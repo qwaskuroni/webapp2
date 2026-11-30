@@ -15,12 +15,17 @@ import {
 import {AnimatePresence, motion} from 'motion/react';
 import {resolveFirestoreVideoUrl} from '../services/firebaseMedia';
 import {getMessagingService} from '../services/messagingService';
-import type {BrandProfile, WelcomeCallConfig} from '../types/chat';
+import type {
+  BrandProfile,
+  ConversationSummary,
+  WelcomeCallConfig,
+} from '../types/chat';
 
 interface ChatHeaderProps {
   isOnline: boolean;
   brandProfile: BrandProfile;
   welcomeCallConfig: WelcomeCallConfig;
+  conversation?: ConversationSummary | null;
   canInstall?: boolean;
   onInstallApp?: () => void;
   onRefreshSystem?: () => Promise<void> | void;
@@ -28,7 +33,11 @@ interface ChatHeaderProps {
 }
 
 type ActiveCallType = 'audio' | 'video' | null;
-type CallPhase = 'ringing' | 'connected' | 'repeat-disconnecting';
+type CallPhase =
+  | 'ringing'
+  | 'connected'
+  | 'repeat-disconnecting'
+  | 'denied-disconnecting';
 
 const HOLD_DURATION_MS = 20_000;
 const FEEDBACK_DELAY_MS = 2_500;
@@ -44,6 +53,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   isOnline,
   brandProfile,
   welcomeCallConfig,
+  conversation = null,
   canInstall = false,
   onInstallApp,
   onRefreshSystem,
@@ -75,7 +85,9 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   const callTickIntervalRef = useRef<number | null>(null);
   const isSpeakerOnRef = useRef<boolean>(true);
   const callPhaseRef = useRef<CallPhase>('ringing');
-  const activeCallModeRef = useRef<'welcome' | 'custom' | 'repeat'>('welcome');
+  const activeCallModeRef = useRef<'welcome' | 'custom' | 'repeat' | 'denied'>(
+    'welcome',
+  );
   const activeCallTypeRef = useRef<ActiveCallType>(null);
   const connectedAtMsRef = useRef<number | null>(null);
   const followUpSentRef = useRef<boolean>(false);
@@ -83,6 +95,21 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
 
   const displayName = brandProfile.displayName.trim() || 'Messages';
   const hasLogo = Boolean(brandProfile.logoDataUrl);
+  const hasMetFourReplies = Boolean(
+    conversation?.welcomeSent &&
+      conversation?.secondReplySent &&
+      conversation?.thirdReplySent &&
+      conversation?.fourthReplySent,
+  );
+  const hasApprovedCustomCall = Boolean(
+    conversation?.codeStatus === 'approved' &&
+      conversation?.customCallVideoId &&
+      !conversation?.customCallUsed,
+  );
+  const isVideoCallReady =
+    !activeCall &&
+    (hasApprovedCustomCall ||
+      (hasMetFourReplies && !conversation?.welcomeCallUsed));
 
   useEffect(() => {
     isSpeakerOnRef.current = isSpeakerOn;
@@ -199,7 +226,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
       setRemoteVideoUrl('');
 
       const service = getMessagingService();
-      if (finishedCallType) {
+      if (finishedCallType && finishedMode !== 'denied') {
         const durationSec = connectedAtMs
           ? Math.max(1, Math.round((Date.now() - connectedAtMs) / 1000))
           : 0;
@@ -220,7 +247,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
         return;
       }
 
-      if (followUp && !followUpSentRef.current) {
+      if (followUp && !followUpSentRef.current && finishedMode !== 'denied') {
         followUpSentRef.current = true;
         void service.triggerCallFollowUp(followUp);
       }
@@ -238,6 +265,10 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
       }
       if (callPhaseRef.current === 'repeat-disconnecting') {
         finishAndCloseCall('repeatCall');
+        return;
+      }
+      if (callPhaseRef.current === 'denied-disconnecting') {
+        finishAndCloseCall(undefined);
         return;
       }
     }
@@ -351,6 +382,32 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
       return;
     }
 
+    const isFourRepliesFromProp = Boolean(
+      conversation?.welcomeSent &&
+        conversation?.secondReplySent &&
+        conversation?.thirdReplySent &&
+        conversation?.fourthReplySent,
+    );
+    const fourRepliesCompleted =
+      isFourRepliesFromProp || (await service.hasCompletedFourReplies());
+    if (callSessionTokenRef.current !== token) return;
+
+    if (!fourRepliesCompleted) {
+      activeCallModeRef.current = 'denied';
+      activeCallTypeRef.current = 'video';
+      connectedAtMsRef.current = null;
+      setActiveCall('video');
+      setCallPhase('denied-disconnecting');
+      callPhaseRef.current = 'denied-disconnecting';
+      startRingtone();
+
+      phaseTimeoutRef.current = window.setTimeout(() => {
+        if (callSessionTokenRef.current !== token) return;
+        finishAndCloseCall(undefined);
+      }, 1700);
+      return;
+    }
+
     setRemoteVideoUrl(welcomeCallConfig.videoUrl || '');
     const alreadyUsed = await service.hasUsedWelcomeCall();
     if (callSessionTokenRef.current !== token) return;
@@ -459,6 +516,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
     }, ringMs);
   }, [
     activeCall,
+    conversation,
     finishAndCloseCall,
     startRingtone,
     stopCallResources,
@@ -466,20 +524,56 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
     welcomeCallConfig,
   ]);
 
-  const startAudioCall = useCallback(() => {
+  const startAudioCall = useCallback(async () => {
     if (activeCall) return;
     stopCallResources();
     followUpSentRef.current = false;
+    const token = callSessionTokenRef.current;
+
+    const service = getMessagingService();
+    const isFourRepliesFromProp = Boolean(
+      conversation?.welcomeSent &&
+        conversation?.secondReplySent &&
+        conversation?.thirdReplySent &&
+        conversation?.fourthReplySent,
+    );
+    const fourRepliesCompleted =
+      isFourRepliesFromProp || (await service.hasCompletedFourReplies());
+    if (callSessionTokenRef.current !== token) return;
+
+    setIsMuted(false);
+    setIsSpeakerOn(true);
+
+    if (!fourRepliesCompleted) {
+      activeCallModeRef.current = 'denied';
+      activeCallTypeRef.current = 'audio';
+      connectedAtMsRef.current = null;
+      setCallPhase('denied-disconnecting');
+      callPhaseRef.current = 'denied-disconnecting';
+      setActiveCall('audio');
+      startRingtone();
+
+      phaseTimeoutRef.current = window.setTimeout(() => {
+        if (callSessionTokenRef.current !== token) return;
+        finishAndCloseCall(undefined);
+      }, 1700);
+      return;
+    }
+
     activeCallModeRef.current = 'welcome';
     activeCallTypeRef.current = 'audio';
     connectedAtMsRef.current = null;
-    setIsMuted(false);
-    setIsSpeakerOn(true);
     setCallPhase('ringing');
     callPhaseRef.current = 'ringing';
     setActiveCall('audio');
     startRingtone();
-  }, [activeCall, startRingtone, stopCallResources]);
+  }, [
+    activeCall,
+    conversation,
+    finishAndCloseCall,
+    startRingtone,
+    stopCallResources,
+  ]);
 
   const cancelHold = useCallback(() => {
     if (intervalRef.current !== null) {
@@ -679,16 +773,38 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
             <button
               type="button"
               onClick={() => void startVideoCall()}
-              aria-label="Video call"
-              title="Video call"
-              className="min-h-[44px] min-w-[42px] sm:min-w-[44px] flex items-center justify-center rounded-full text-[#E5E7EB] hover:text-white hover:bg-white/[0.08] active:scale-[0.95] transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/70"
+              aria-label={
+                isVideoCallReady ? 'Video call available' : 'Video call'
+              }
+              title={
+                isVideoCallReady
+                  ? 'Video call is now available'
+                  : 'Video call'
+              }
+              className={`relative min-h-[44px] min-w-[42px] sm:min-w-[44px] flex items-center justify-center rounded-full active:scale-[0.95] transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/70 ${
+                isVideoCallReady
+                  ? 'bg-emerald-500/15 text-emerald-400 hover:text-emerald-300 hover:bg-emerald-500/24 ring-1 ring-emerald-400/40'
+                  : 'text-[#E5E7EB] hover:text-white hover:bg-white/[0.08]'
+              }`}
             >
-              <Video className="w-[21px] h-[21px] stroke-[1.85]" />
+              {isVideoCallReady && (
+                <>
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-1.5 rounded-full bg-emerald-400/30 animate-ping"
+                  />
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute top-2 right-2 w-2 h-2 rounded-full bg-emerald-400 ring-2 ring-[#11141B]"
+                  />
+                </>
+              )}
+              <Video className="relative w-[21px] h-[21px] stroke-[1.85]" />
             </button>
 
             <button
               type="button"
-              onClick={startAudioCall}
+              onClick={() => void startAudioCall()}
               aria-label="Audio call"
               title="Audio call"
               className="min-h-[44px] min-w-[42px] sm:min-w-[44px] flex items-center justify-center rounded-full text-[#E5E7EB] hover:text-white hover:bg-white/[0.08] active:scale-[0.95] transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/70"
@@ -904,14 +1020,22 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
                 <h2 className="mt-1 text-xl font-semibold text-[#F3F5F8] truncate drop-shadow">
                   {displayName}
                 </h2>
-                <p className="mt-0.5 text-sm text-[#D1D5DB] tabular-nums drop-shadow">
-                  {callPhase === 'repeat-disconnecting'
-                    ? 'Unavailable · Disconnecting...'
-                    : callPhase === 'connected'
-                      ? formatTimer(callElapsedSec)
-                      : isOnline
-                        ? 'Ringing...'
-                        : 'Offline'}
+                <p
+                  className={`mt-0.5 text-sm tabular-nums drop-shadow ${
+                    callPhase === 'denied-disconnecting'
+                      ? 'text-rose-300 font-medium'
+                      : 'text-[#D1D5DB]'
+                  }`}
+                >
+                  {callPhase === 'denied-disconnecting'
+                    ? 'Call declined · Disconnecting...'
+                    : callPhase === 'repeat-disconnecting'
+                      ? 'Unavailable · Disconnecting...'
+                      : callPhase === 'connected'
+                        ? formatTimer(callElapsedSec)
+                        : isOnline
+                          ? 'Ringing...'
+                          : 'Offline'}
                 </p>
               </div>
             </div>
