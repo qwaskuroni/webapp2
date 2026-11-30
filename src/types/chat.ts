@@ -174,7 +174,11 @@ export interface MessagingService {
     durationSec: number,
     outcome: CallLogOutcome,
   ): Promise<void>;
-  getSequenceConfig(key: SequenceKey): Promise<WelcomeConfig>;
+  getSequenceConfig(
+    key: SequenceKey,
+    resolveAudioUrls?: boolean,
+    forceRefresh?: boolean,
+  ): Promise<WelcomeConfig>;
   saveSequenceConfig(
     key: SequenceKey,
     config: WelcomeConfig,
@@ -230,4 +234,24 @@ export interface MessagingService {
   ): Promise<void>;
   markConversationRead(sessionId: string): Promise<void>;
   clearConversation(sessionId: string): Promise<void>;
+  purgeExpiredConversationsAllServers(options?: {
+    force?: boolean;
+    authTokensByProject?: Record<string, string>;
+  }): Promise<ServerCleanupReport>;
+}
+
+export interface ServerCleanupResult {
+  projectId: string;
+  label: string;
+  deletedConversations: number;
+  deletedMessages: number;
+  status: 'cleaned' | 'skipped_recent' | 'auth_needed' | 'error';
+  error?: string;
+}
+
+export interface ServerCleanupReport {
+  ranAt: number;
+  results: ServerCleanupResult[];
+  totalDeletedConversations: number;
+  totalDeletedMessages: number;
 }

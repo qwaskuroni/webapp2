@@ -86,6 +86,7 @@ import type {
   ConversationSummary,
   PwaInstallRecord,
   SequenceKey,
+  ServerCleanupReport,
   WelcomeCallConfig,
   WelcomeConfig,
 } from '../types/chat';
@@ -183,6 +184,15 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const [copiedHelperKey, setCopiedHelperKey] = useState<
     'domain' | 'rules' | null
   >(null);
+  const [standbyAdminTokens, setStandbyAdminTokens] = useState<
+    Record<string, string>
+  >({});
+  const [cleanupReport, setCleanupReport] =
+    useState<ServerCleanupReport | null>(null);
+  const [isRunningCleanup, setIsRunningCleanup] = useState(false);
+  const [cleaningStandbyId, setCleaningStandbyId] = useState<string | null>(
+    null,
+  );
 
   // Navigation & Drawer state
   const [activeSection, setActiveSection] = useState<AdminSection>('overview');
@@ -423,7 +433,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     ];
     keys.forEach((key) => {
       void service
-        .getSequenceConfig(key)
+        .getSequenceConfig(key, true, reloadNonce > 0)
         .then((cfg) => {
           if (!active) return;
           setSequenceConfigs((prev) => ({
@@ -459,6 +469,17 @@ export const AdminPage: React.FC<AdminPageProps> = ({
         recordLoadError(err);
       });
 
+    return () => {
+      active = false;
+      unsubConversations();
+    };
+  }, [isAdmin, reloadNonce]);
+
+  // Subscribe to PWA install analytics only while Overview section is active
+  useEffect(() => {
+    if (!isAdmin || activeSection !== 'overview') return;
+    let active = true;
+    const service = getMessagingService();
     setInstallsError(null);
     const unsubInstalls = service.subscribePwaInstalls(
       (list) => {
@@ -474,10 +495,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
 
     return () => {
       active = false;
-      unsubConversations();
       unsubInstalls();
     };
-  }, [isAdmin, reloadNonce]);
+  }, [isAdmin, activeSection, reloadNonce]);
 
   // Subscribe to selected customer thread in real time
   useEffect(() => {
@@ -625,6 +645,10 @@ export const AdminPage: React.FC<AdminPageProps> = ({
         idToken: session.idToken,
         projectId: profile.projectId,
       });
+      setStandbyAdminTokens((prev) => ({
+        ...prev,
+        [profile.projectId]: session.idToken,
+      }));
       setActiveSection('firebase');
     } catch (err) {
       setAuthError(
@@ -637,9 +661,95 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     }
   };
 
+  const buildCleanupAuthTokens = async (): Promise<Record<string, string>> => {
+    const tokens: Record<string, string> = {...standbyAdminTokens};
+    if (auth.currentUser && isAdminUser(auth.currentUser)) {
+      try {
+        tokens[activeFirebaseConfig.projectId] =
+          await auth.currentUser.getIdToken();
+      } catch {
+        // Ignore token fetch errors
+      }
+    }
+    if (fallbackAuthSession?.projectId && fallbackAuthSession?.idToken) {
+      tokens[fallbackAuthSession.projectId] = fallbackAuthSession.idToken;
+    }
+    return tokens;
+  };
+
+  const runMultiServerCleanup = async (
+    force: boolean,
+    extraTokens?: Record<string, string>,
+  ) => {
+    if (force) {
+      setIsRunningCleanup(true);
+      setFbActionError(null);
+    }
+    try {
+      const tokens = {
+        ...(await buildCleanupAuthTokens()),
+        ...(extraTokens ?? {}),
+      };
+      const report =
+        await getMessagingService().purgeExpiredConversationsAllServers({
+          force,
+          authTokensByProject: tokens,
+        });
+      setCleanupReport(report);
+      if (force) {
+        setFbActionSuccess(
+          `24-hour cleanup finished: ${report.totalDeletedConversations} expired conversations (${report.totalDeletedMessages} messages) deleted.`,
+        );
+      }
+    } catch (err) {
+      if (force) {
+        setFbActionError(
+          err instanceof Error
+            ? err.message
+            : 'Failed to clean expired conversations.',
+        );
+      }
+    } finally {
+      if (force) {
+        setIsRunningCleanup(false);
+      }
+    }
+  };
+
+  const handleVerifyAndCleanStandbyServer = async (
+    conn: FirebaseConnectionProfile,
+  ) => {
+    setCleaningStandbyId(conn.id);
+    setFbActionError(null);
+    setFbActionSuccess(null);
+    try {
+      const session = await signInWithSavedFirebaseConnection(conn);
+      setStandbyAdminTokens((prev) => ({
+        ...prev,
+        [conn.projectId]: session.idToken,
+      }));
+      await runMultiServerCleanup(true, {[conn.projectId]: session.idToken});
+    } catch (err) {
+      setFbActionError(
+        err instanceof Error
+          ? err.message
+          : `Could not verify admin access for ${conn.projectId}.`,
+      );
+    } finally {
+      setCleaningStandbyId(null);
+    }
+  };
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    void runMultiServerCleanup(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAdmin, fallbackAuthSession?.projectId]);
+
   const handleSignOut = async () => {
     await signOut(auth).catch(() => {});
     setFallbackAuthSession(null);
+    setStandbyAdminTokens({});
     setConversations([]);
     setSelectedSessionId(null);
     setThreadMessages([]);
@@ -3622,6 +3732,111 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                         );
                       })}
                     </div>
+                  </section>
+
+                  {/* 24-Hour Auto-Delete & Server Quota Cleanup */}
+                  <section className="rounded-2xl bg-[#12151C] border border-white/[0.08] overflow-hidden">
+                    <div className="px-4 py-3.5 border-b border-white/[0.08] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="flex items-start gap-2.5">
+                        <Clock className="w-4 h-4 text-[#0099FF] mt-0.5 shrink-0" />
+                        <div>
+                          <h2 className="text-sm font-semibold text-[#F3F5F8]">
+                            24-Hour Auto-Delete Across All Servers
+                          </h2>
+                          <p className="mt-0.5 text-xs text-[#9CA3AF]">
+                            Customer messages &amp; conversations older than 24
+                            hours are automatically removed from every server
+                            and local cache. Admin setups &amp; install stats
+                            are kept.
+                          </p>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={isRunningCleanup}
+                        onClick={() => void runMultiServerCleanup(true)}
+                        className="min-h-[38px] px-3.5 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] disabled:opacity-50 text-xs font-semibold text-[#F3F5F8] flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5 text-rose-400" />
+                        <span>
+                          {isRunningCleanup
+                            ? 'Cleaning...'
+                            : 'Clean 24h History Now'}
+                        </span>
+                      </button>
+                    </div>
+
+                    {cleanupReport && cleanupReport.results.length > 0 && (
+                      <div className="divide-y divide-white/[0.06]">
+                        {cleanupReport.results.map((res) => {
+                          const matchingConn = fbRegistry.connections.find(
+                            (c) => c.projectId === res.projectId,
+                          );
+                          const isVerifying =
+                            matchingConn !== undefined &&
+                            cleaningStandbyId === matchingConn.id;
+                          return (
+                            <div
+                              key={`${res.projectId}_${res.label}`}
+                              className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="text-xs font-semibold text-[#F3F5F8] truncate">
+                                    {res.label}
+                                  </span>
+                                  <span
+                                    className={`px-2 py-0.5 rounded-md text-[11px] font-medium ${
+                                      res.status === 'cleaned'
+                                        ? 'bg-emerald-500/15 text-emerald-300'
+                                        : res.status === 'skipped_recent'
+                                          ? 'bg-white/[0.07] text-[#9CA3AF]'
+                                          : res.status === 'auth_needed'
+                                            ? 'bg-amber-500/15 text-amber-300'
+                                            : 'bg-rose-500/15 text-rose-300'
+                                    }`}
+                                  >
+                                    {res.status === 'cleaned'
+                                      ? `Cleaned (${res.deletedConversations} chats / ${res.deletedMessages} msgs)`
+                                      : res.status === 'skipped_recent'
+                                        ? 'Checked Recently'
+                                        : res.status === 'auth_needed'
+                                          ? 'Sign In to Clean Standby'
+                                          : 'Cleanup Error'}
+                                  </span>
+                                </div>
+                                <p className="mt-0.5 text-[11px] text-[#9CA3AF] font-mono break-all">
+                                  {res.projectId}
+                                </p>
+                                {res.error && (
+                                  <p className="mt-0.5 text-[11px] text-rose-300">
+                                    {res.error}
+                                  </p>
+                                )}
+                              </div>
+
+                              {res.status === 'auth_needed' && matchingConn && (
+                                <button
+                                  type="button"
+                                  disabled={isVerifying || isRunningCleanup}
+                                  onClick={() =>
+                                    void handleVerifyAndCleanStandbyServer(
+                                      matchingConn,
+                                    )
+                                  }
+                                  className="min-h-[34px] px-3 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-xs font-medium text-amber-200 whitespace-nowrap shrink-0 transition-colors"
+                                >
+                                  {isVerifying
+                                    ? 'Verifying...'
+                                    : 'Verify & Clean'}
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </section>
 
                   {/* Add New Firebase Connection */}

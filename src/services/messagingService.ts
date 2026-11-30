@@ -1,3 +1,4 @@
+import {deleteApp, initializeApp} from 'firebase/app';
 import {
   Timestamp,
   collection,
@@ -6,15 +7,20 @@ import {
   getDocFromServer,
   getDocs,
   getDocsFromServer,
+  getFirestore,
   increment,
+  limit,
+  limitToLast,
   onSnapshot,
   orderBy,
   query,
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
   writeBatch,
   type DocumentData,
+  type Firestore,
   type QuerySnapshot,
 } from 'firebase/firestore';
 import {
@@ -39,6 +45,8 @@ import type {
   PwaInstallSource,
   SendMessagePayload,
   SequenceKey,
+  ServerCleanupReport,
+  ServerCleanupResult,
   UnsubscribeFn,
   WelcomeCallConfig,
   WelcomeConfig,
@@ -53,17 +61,27 @@ import {
   uploadAudioToFirestore,
   uploadVideoToFirestore,
 } from './firebaseMedia';
+import {
+  loadCachedRegistry,
+  type FirebaseConnectionProfile,
+} from './firebaseConnections';
 import {getAudioBlob, getMediaBlob} from './mediaStorage';
 import {
+  MESSAGE_RETENTION_MS,
   appendArchivedMessages,
+  clearCustomerLocalHistory,
   enqueueOutboxMessage,
   getOrCreateBrowserSessionId,
   getOrCreatePwaInstallId,
+  getRecordedSessionFirebaseConnections,
   getRecordedSessionProject,
+  isExpiredTimestamp,
   loadArchivedMessages,
   loadCachedMessages,
   loadOutboxQueue,
   outboxItemsToChatMessages,
+  pruneExpiredMessages,
+  recordSessionFirebaseConnection,
   recoverIndexedDbSessionId,
   removeOutboxMessage,
   saveCachedMessages,
@@ -78,6 +96,14 @@ const WELCOME_CALL_USED_PREFIX = 'chat_welcome_call_used_v1_';
 const PENDING_REPLIES_PREFIX = 'chat_pending_replies_v1_';
 const PENDING_STAGE_PREFIX = 'chat_pending_stage_v1_';
 const PWA_INSTALL_SYNCED_PREFIX = 'chat_pwa_install_synced_v1_';
+const SEQUENCE_CACHE_PREFIX = 'chat_seq_cfg_v1_';
+const ADMIN_SWEEP_TS_PREFIX = 'chat_admin_24h_sweep_v1_';
+const CUSTOMER_MULTI_CLEANUP_PREFIX = 'chat_multi_cleanup_v1_';
+
+const SEQUENCE_CACHE_TTL_MS = 15 * 60 * 1000;
+const SETTINGS_CACHE_TTL_MS = 5 * 60 * 1000;
+const ADMIN_SWEEP_COOLDOWN_MS = 60 * 60 * 1000;
+const CUSTOMER_MULTI_CLEANUP_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 
 const STAGE_COMPLETED_FIELD_MAP: Partial<Record<SequenceKey, string>> = {
   welcome: 'welcomeSent',
@@ -422,6 +448,17 @@ class FirebaseMessagingService implements MessagingService {
   private typingListeners = new Set<(isTyping: boolean) => void>();
   private syncedMessages: ChatMessage[] = [];
   private customerListeners = new Set<(messages: ChatMessage[]) => void>();
+  private brandListeners = new Set<(profile: BrandProfile) => void>();
+  private welcomeCallListeners = new Set<(config: WelcomeCallConfig) => void>();
+  private sequenceMemoryCache = new Map<
+    string,
+    {config: WelcomeConfig; cachedAt: number}
+  >();
+  private latestConvData: Record<string, unknown> | null = null;
+  private latestConvExists: boolean | null = null;
+  private hasServerConvSnapshot = false;
+  private expiryTimer: number | null = null;
+  private isCleaningExpiredCustomer = false;
   private isFlushingOutbox = false;
   private isResumingPending = false;
   private resumeRetryTimer: number | null = null;
@@ -446,14 +483,268 @@ class FirebaseMessagingService implements MessagingService {
     return run;
   }
 
+  private scheduleNextExpiryCheck(messages: ChatMessage[]): void {
+    if (this.expiryTimer !== null) {
+      window.clearTimeout(this.expiryTimer);
+      this.expiryTimer = null;
+    }
+    if (messages.length === 0) return;
+
+    let oldestTs = Infinity;
+    for (const msg of messages) {
+      if (Number.isFinite(msg.timestamp) && msg.timestamp > 0 && msg.timestamp < oldestTs) {
+        oldestTs = msg.timestamp;
+      }
+    }
+    if (!Number.isFinite(oldestTs)) return;
+
+    const remainingMs = Math.max(250, oldestTs + MESSAGE_RETENTION_MS - Date.now());
+    const clampedMs = Math.min(remainingMs, 2_147_000_000);
+    this.expiryTimer = window.setTimeout(() => {
+      this.expiryTimer = null;
+      const {kept, expired} = pruneExpiredMessages(this.syncedMessages);
+      if (expired.length > 0) {
+        this.syncedMessages = kept;
+        void saveCachedMessages(this.sessionId, kept);
+        void this.emitCustomerMessages();
+        void this.deleteExpiredMessagesForSession(
+          this.sessionId,
+          expired,
+          kept.length === 0,
+        );
+      } else {
+        this.scheduleNextExpiryCheck(kept);
+      }
+    }, clampedMs);
+  }
+
+  private async deleteCustomerVoiceAudioChunks(
+    targetDb: Firestore,
+    audioIds: string[],
+  ): Promise<void> {
+    for (const audioId of audioIds) {
+      if (!audioId || !audioId.startsWith('voice_')) continue;
+      try {
+        const chunksSnap = await getDocs(
+          query(collection(targetDb, `audioFiles/${audioId}/chunks`), limit(100)),
+        );
+        if (chunksSnap.empty) continue;
+        const batch = writeBatch(targetDb);
+        chunksSnap.docs.forEach((d) => batch.delete(d.ref));
+        await batch.commit();
+      } catch {
+        // Ignore if already deleted or rules disallow
+      }
+    }
+  }
+
+  private async cleanupExpiredSessionOnOtherServer(
+    sessionId: string,
+    profile: FirebaseConnectionProfile,
+    cutoffMs: number,
+  ): Promise<void> {
+    const cooldownKey = `${CUSTOMER_MULTI_CLEANUP_PREFIX}${sessionId}_${profile.projectId}`;
+    try {
+      const lastRun = Number(window.localStorage.getItem(cooldownKey) || '0');
+      if (lastRun > 0 && Date.now() - lastRun < CUSTOMER_MULTI_CLEANUP_COOLDOWN_MS) {
+        return;
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+
+    const appName = `cust_cleanup_${profile.projectId}_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const tempApp = initializeApp(
+      {
+        apiKey: profile.apiKey,
+        authDomain: profile.authDomain,
+        projectId: profile.projectId,
+        storageBucket: profile.storageBucket || undefined,
+        messagingSenderId: profile.messagingSenderId || undefined,
+        appId: profile.appId,
+        measurementId: profile.measurementId || undefined,
+      },
+      appName,
+    );
+
+    try {
+      const dbId = profile.firestoreDatabaseId?.trim() || '(default)';
+      const tempDb =
+        dbId !== '(default)' ? getFirestore(tempApp, dbId) : getFirestore(tempApp);
+      const cutoffTs = Timestamp.fromMillis(cutoffMs);
+      const expiredSnap = await getDocs(
+        query(
+          collection(tempDb, `conversations/${sessionId}/messages`),
+          where('createdAt', '<=', cutoffTs),
+          limit(100),
+        ),
+      );
+      const voiceIds: string[] = [];
+      if (!expiredSnap.empty) {
+        for (let i = 0; i < expiredSnap.docs.length; i += 400) {
+          const batch = writeBatch(tempDb);
+          const slice = expiredSnap.docs.slice(i, i + 400);
+          slice.forEach((d) => {
+            const audioId = d.data()?.audioId;
+            if (typeof audioId === 'string' && audioId.startsWith('voice_')) {
+              voiceIds.push(audioId);
+            }
+            batch.delete(d.ref);
+          });
+          await batch.commit().catch(() => {});
+        }
+        await this.deleteCustomerVoiceAudioChunks(tempDb, voiceIds);
+      }
+
+      const convRef = doc(tempDb, 'conversations', sessionId);
+      const convSnap = await getDoc(convRef).catch(() => null);
+      if (convSnap?.exists()) {
+        const updatedAtMs = toTimestampMs(convSnap.data().updatedAt);
+        if (isExpiredTimestamp(updatedAtMs)) {
+          await writeBatch(tempDb).delete(convRef).commit().catch(() => {});
+        }
+      }
+
+      try {
+        window.localStorage.setItem(cooldownKey, String(Date.now()));
+      } catch {
+        // Ignore storage errors
+      }
+    } catch {
+      // Non-fatal on standby servers
+    } finally {
+      await deleteApp(tempApp).catch(() => {});
+    }
+  }
+
+  private async deleteExpiredMessagesForSession(
+    sessionId: string,
+    expiredMessages: ChatMessage[],
+    deleteConversationIfExpired = false,
+  ): Promise<void> {
+    if (this.isCleaningExpiredCustomer) return;
+    this.isCleaningExpiredCustomer = true;
+
+    try {
+      const voiceIds: string[] = [];
+      for (let i = 0; i < expiredMessages.length; i += 400) {
+        const slice = expiredMessages.slice(i, i + 400);
+        const batch = writeBatch(db);
+        slice.forEach((msg) => {
+          if (msg.audio?.storageId?.startsWith('voice_')) {
+            voiceIds.push(msg.audio.storageId);
+          }
+          batch.delete(doc(db, `conversations/${sessionId}/messages`, msg.id));
+        });
+        await batch.commit().catch(() => {});
+      }
+
+      if (voiceIds.length > 0) {
+        await this.deleteCustomerVoiceAudioChunks(db, voiceIds);
+      }
+
+      if (deleteConversationIfExpired) {
+        const convRef = doc(db, 'conversations', sessionId);
+        const updatedAtMs = this.latestConvData?.updatedAt
+          ? toTimestampMs(this.latestConvData.updatedAt)
+          : 0;
+        if (!updatedAtMs || isExpiredTimestamp(updatedAtMs)) {
+          try {
+            await writeBatch(db).delete(convRef).commit();
+            this.latestConvData = null;
+            this.latestConvExists = false;
+          } catch {
+            // Conversation may not be expired yet or rules may deny
+          }
+        }
+        await clearCustomerLocalHistory(sessionId);
+      }
+
+      // Clean expired history for this session on any previously used Firebase servers
+      const cutoffMs = Date.now() - MESSAGE_RETENTION_MS;
+      const recorded = await getRecordedSessionFirebaseConnections(sessionId);
+      const activeDbId = activeFirebaseConfig.firestoreDatabaseId || '(default)';
+      const otherServers = recorded.filter(
+        (p) =>
+          p.projectId !== activeFirebaseConfig.projectId ||
+          (p.firestoreDatabaseId || '(default)') !== activeDbId,
+      );
+      for (const srv of otherServers) {
+        await this.cleanupExpiredSessionOnOtherServer(sessionId, srv, cutoffMs);
+      }
+    } finally {
+      this.isCleaningExpiredCustomer = false;
+    }
+  }
+
+  private async deleteExpiredConversationForSession(
+    sessionId: string,
+  ): Promise<void> {
+    if (this.isCleaningExpiredCustomer) return;
+    this.isCleaningExpiredCustomer = true;
+    try {
+      const cutoffTs = Timestamp.fromMillis(Date.now() - MESSAGE_RETENTION_MS);
+      const msgsSnap = await getDocs(
+        query(
+          collection(db, `conversations/${sessionId}/messages`),
+          where('createdAt', '<=', cutoffTs),
+          limit(200),
+        ),
+      ).catch(() => null);
+
+      const voiceIds: string[] = [];
+      if (msgsSnap && !msgsSnap.empty) {
+        const batch = writeBatch(db);
+        msgsSnap.docs.forEach((d) => {
+          const audioId = d.data()?.audioId;
+          if (typeof audioId === 'string' && audioId.startsWith('voice_')) {
+            voiceIds.push(audioId);
+          }
+          batch.delete(d.ref);
+        });
+        await batch.commit().catch(() => {});
+      }
+      if (voiceIds.length > 0) {
+        await this.deleteCustomerVoiceAudioChunks(db, voiceIds);
+      }
+
+      const convRef = doc(db, 'conversations', sessionId);
+      await writeBatch(db).delete(convRef).commit().catch(() => {});
+      this.syncedMessages = [];
+      this.latestConvData = null;
+      this.latestConvExists = false;
+      await clearCustomerLocalHistory(sessionId);
+      await this.emitCustomerMessages();
+    } finally {
+      this.isCleaningExpiredCustomer = false;
+    }
+  }
+
   private async markStageCompleted(
     sessionId: string,
     key: SequenceKey,
   ): Promise<void> {
     const field = STAGE_COMPLETED_FIELD_MAP[key];
     if (!field) return;
+    if (
+      sessionId === this.sessionId &&
+      this.latestConvData &&
+      this.latestConvData[field] === true
+    ) {
+      return;
+    }
     const convRef = doc(db, 'conversations', sessionId);
     try {
+      if (sessionId === this.sessionId && this.latestConvExists === true) {
+        await updateDoc(convRef, {
+          [field]: true,
+          updatedAt: serverTimestamp(),
+        });
+        if (this.latestConvData) {
+          this.latestConvData = {...this.latestConvData, [field]: true};
+        }
+        return;
+      }
       const snap = await getDoc(convRef);
       if (snap.exists() && snap.data()[field] !== true) {
         await updateDoc(convRef, {
@@ -525,10 +816,22 @@ class FirebaseMessagingService implements MessagingService {
         this.sessionId,
         activeFirebaseConfig.projectId,
       );
-      const q = query(collection(db, path), orderBy('createdAt', 'asc'));
+      const q = query(
+        collection(db, path),
+        orderBy('createdAt', 'asc'),
+        limitToLast(150),
+      );
       const snap = await getDocs(q);
       const mapped = await mapSnapshotToMessages(snap);
-      await saveCachedMessages(this.sessionId, mapped);
+      const {kept, expired} = pruneExpiredMessages(mapped);
+      if (expired.length > 0) {
+        void this.deleteExpiredMessagesForSession(
+          this.sessionId,
+          expired,
+          kept.length === 0,
+        );
+      }
+      await saveCachedMessages(this.sessionId, kept);
       const [archived, queue] = await Promise.all([
         loadArchivedMessages(this.sessionId),
         loadOutboxQueue(this.sessionId),
@@ -536,7 +839,7 @@ class FirebaseMessagingService implements MessagingService {
       const queuedMsgs = await outboxItemsToChatMessages(queue);
       const byId = new Map<string, ChatMessage>();
       for (const msg of archived) byId.set(msg.id, msg);
-      for (const msg of mapped) byId.set(msg.id, msg);
+      for (const msg of kept) byId.set(msg.id, msg);
       for (const msg of queuedMsgs) byId.set(msg.id, msg);
       return Array.from(byId.values()).sort((a, b) => a.timestamp - b.timestamp);
     } catch (error) {
@@ -597,10 +900,15 @@ class FirebaseMessagingService implements MessagingService {
       if (hydrated.length > 0 || this.syncedMessages.length === 0) {
         this.syncedMessages = hydrated;
       }
+      this.scheduleNextExpiryCheck(this.syncedMessages);
       await this.emitCustomerMessages();
 
       const path = `conversations/${this.sessionId}/messages`;
-      const q = query(collection(db, path), orderBy('createdAt', 'asc'));
+      const q = query(
+        collection(db, path),
+        orderBy('createdAt', 'asc'),
+        limitToLast(150),
+      );
 
       unsubSnapshot = onSnapshot(
         q,
@@ -608,9 +916,20 @@ class FirebaseMessagingService implements MessagingService {
           const gen = ++snapshotGen;
           void mapSnapshotToMessages(snap).then(async (mapped) => {
             if (!active || gen !== snapshotGen) return;
-            if (mapped.length > 0 || !snap.metadata.fromCache) {
+
+            const {kept, expired} = pruneExpiredMessages(mapped);
+            if (expired.length > 0 && !snap.metadata.fromCache) {
+              void this.deleteExpiredMessagesForSession(
+                this.sessionId,
+                expired,
+                kept.length === 0,
+              );
+            }
+
+            if (kept.length > 0 || !snap.metadata.fromCache) {
               if (
-                mapped.length === 0 &&
+                kept.length === 0 &&
+                expired.length === 0 &&
                 !snap.metadata.fromCache &&
                 this.syncedMessages.length > 0
               ) {
@@ -619,7 +938,7 @@ class FirebaseMessagingService implements MessagingService {
                 );
                 if (!recordedProject) {
                   try {
-                    const convSnap = await getDocFromServer(
+                    const convSnap = await getDoc(
                       doc(db, 'conversations', this.sessionId),
                     );
                     if (!convSnap.exists()) {
@@ -637,15 +956,20 @@ class FirebaseMessagingService implements MessagingService {
                 }
               }
 
-              if (!snap.metadata.fromCache) {
+              if (!snap.metadata.fromCache && kept.length > 0) {
                 await setRecordedSessionProject(
                   this.sessionId,
                   activeFirebaseConfig.projectId,
                 );
+                void recordSessionFirebaseConnection(
+                  this.sessionId,
+                  activeFirebaseConfig,
+                );
               }
 
-              this.syncedMessages = mapped;
-              await saveCachedMessages(this.sessionId, mapped);
+              this.syncedMessages = kept;
+              this.scheduleNextExpiryCheck(kept);
+              await saveCachedMessages(this.sessionId, kept);
             }
             if (!active || gen !== snapshotGen) return;
             await this.emitCustomerMessages();
@@ -678,7 +1002,11 @@ class FirebaseMessagingService implements MessagingService {
     listener: (messages: ChatMessage[]) => void,
   ): UnsubscribeFn {
     const path = `conversations/${sessionId}/messages`;
-    const q = query(collection(db, path), orderBy('createdAt', 'asc'));
+    const q = query(
+      collection(db, path),
+      orderBy('createdAt', 'asc'),
+      limitToLast(200),
+    );
     let active = true;
     let snapshotGen = 0;
 
@@ -688,7 +1016,15 @@ class FirebaseMessagingService implements MessagingService {
         const gen = ++snapshotGen;
         void mapSnapshotToMessages(snap).then((mapped) => {
           if (!active || gen !== snapshotGen) return;
-          listener(mapped);
+          const {kept, expired} = pruneExpiredMessages(mapped);
+          if (expired.length > 0 && !snap.metadata.fromCache) {
+            void this.deleteExpiredMessagesForSession(
+              sessionId,
+              expired,
+              kept.length === 0,
+            );
+          }
+          listener(kept);
         });
       },
       (error) => {
@@ -723,11 +1059,30 @@ class FirebaseMessagingService implements MessagingService {
         convRef,
         (snap) => {
           if (!active) return;
+          if (!snap.metadata.fromCache) {
+            this.hasServerConvSnapshot = true;
+          }
           if (!snap.exists()) {
+            this.latestConvExists = false;
+            this.latestConvData = null;
             listener(null);
             return;
           }
-          listener(parseConversationSummary(snap.id, snap.data()));
+          const rawData = snap.data();
+          this.latestConvExists = true;
+          this.latestConvData = rawData;
+
+          const parsed = parseConversationSummary(snap.id, rawData);
+          if (
+            !snap.metadata.fromCache &&
+            isExpiredTimestamp(parsed.updatedAt) &&
+            !this.isCleaningExpiredCustomer
+          ) {
+            void this.deleteExpiredConversationForSession(this.sessionId);
+            listener(null);
+            return;
+          }
+          listener(parsed);
         },
         () => {
           // Keep current state when offline or unavailable
@@ -746,7 +1101,11 @@ class FirebaseMessagingService implements MessagingService {
     onError?: (error: Error) => void,
   ): UnsubscribeFn {
     const path = 'conversations';
-    const q = query(collection(db, path), orderBy('updatedAt', 'desc'));
+    const q = query(
+      collection(db, path),
+      orderBy('updatedAt', 'desc'),
+      limit(100),
+    );
 
     return onSnapshot(
       q,
@@ -904,17 +1263,22 @@ class FirebaseMessagingService implements MessagingService {
         : firstAtt?.name || 'Attachment');
 
     let triggerKey: SequenceKey | null = null;
+    let knownWelcomeSentForTrigger = false;
 
     await this.runSerializedCommit(async () => {
       try {
-        let convSnap;
-        try {
-          convSnap = await getDocFromServer(convRef);
-        } catch (serverErr) {
-          if (!isNetworkUnavailableError(serverErr)) {
-            throw serverErr;
-          }
-          convSnap = await getDoc(convRef);
+        let convExists = false;
+        let existingData: Record<string, unknown> | undefined;
+
+        if (this.hasServerConvSnapshot && this.latestConvExists !== null) {
+          convExists = this.latestConvExists;
+          existingData = this.latestConvData ?? undefined;
+        } else {
+          const convSnap = await getDoc(convRef);
+          convExists = convSnap.exists();
+          existingData = convExists ? convSnap.data() : undefined;
+          this.latestConvExists = convExists;
+          this.latestConvData = existingData ?? null;
         }
 
         const batch = writeBatch(db);
@@ -922,9 +1286,10 @@ class FirebaseMessagingService implements MessagingService {
           this.sessionId,
         );
 
-        if (!convSnap.exists()) {
+        if (!convExists || !existingData) {
           triggerKey = replyAlreadyInFlight ? null : 'welcome';
-          batch.set(convRef, {
+          knownWelcomeSentForTrigger = false;
+          const initialConv = {
             sessionId: this.sessionId,
             customerLabel: `Customer ${this.sessionId.slice(-4).toUpperCase()}`,
             lastMessageText: previewText.slice(0, 500),
@@ -942,10 +1307,13 @@ class FirebaseMessagingService implements MessagingService {
             customCallUsed: false,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
-          });
+          };
+          batch.set(convRef, initialConv);
+          this.latestConvExists = true;
+          this.latestConvData = initialConv;
         } else {
-          const existingData = convSnap.data();
           const wasWelcomeSent = Boolean(existingData.welcomeSent);
+          knownWelcomeSentForTrigger = wasWelcomeSent;
           const wasSecondSent = Boolean(existingData.secondReplySent);
           const wasThirdSent = Boolean(existingData.thirdReplySent);
           const wasFourthSent = Boolean(existingData.fourthReplySent);
@@ -1067,12 +1435,21 @@ class FirebaseMessagingService implements MessagingService {
           this.sessionId,
           activeFirebaseConfig.projectId,
         );
+        void recordSessionFirebaseConnection(
+          this.sessionId,
+          activeFirebaseConfig,
+        );
 
         if (triggerKey) {
           savePendingStage(this.sessionId, triggerKey);
           const reservationId = createSafeId('seqres');
           this.activeSequenceReservations.add(reservationId);
-          void this.triggerSequence(this.sessionId, triggerKey, reservationId);
+          void this.triggerSequence(
+            this.sessionId,
+            triggerKey,
+            reservationId,
+            knownWelcomeSentForTrigger,
+          );
         } else if (
           (loadPendingReplies(this.sessionId).length > 0 ||
             loadPendingStage(this.sessionId) !== null) &&
@@ -1110,12 +1487,15 @@ class FirebaseMessagingService implements MessagingService {
   }
 
   private async ensureConversationDoc(): Promise<void> {
+    if (this.latestConvExists === true && this.latestConvData) {
+      return;
+    }
     const convPath = `conversations/${this.sessionId}`;
     const convRef = doc(db, 'conversations', this.sessionId);
     try {
       const convSnap = await getDoc(convRef);
       if (!convSnap.exists()) {
-        await setDoc(convRef, {
+        const initialConv = {
           sessionId: this.sessionId,
           customerLabel: `Customer ${this.sessionId.slice(-4).toUpperCase()}`,
           lastMessageText: '',
@@ -1133,7 +1513,17 @@ class FirebaseMessagingService implements MessagingService {
           customCallUsed: false,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
-        });
+        };
+        await setDoc(convRef, initialConv);
+        this.latestConvExists = true;
+        this.latestConvData = initialConv;
+        void recordSessionFirebaseConnection(
+          this.sessionId,
+          activeFirebaseConfig,
+        );
+      } else {
+        this.latestConvExists = true;
+        this.latestConvData = convSnap.data();
       }
     } catch (error) {
       if (!isNetworkUnavailableError(error)) {
@@ -1180,12 +1570,17 @@ class FirebaseMessagingService implements MessagingService {
         }
       }
 
-      const convSnap = await getDoc(convRef);
-      if (!convSnap.exists()) {
-        if (sessionId === this.sessionId) {
-          await this.ensureConversationDoc();
-        } else {
-          return;
+      if (sessionId !== this.sessionId || this.latestConvExists !== true) {
+        const convSnap = await getDoc(convRef);
+        if (!convSnap.exists()) {
+          if (sessionId === this.sessionId) {
+            await this.ensureConversationDoc();
+          } else {
+            return;
+          }
+        } else if (sessionId === this.sessionId) {
+          this.latestConvExists = true;
+          this.latestConvData = convSnap.data();
         }
       }
 
@@ -1241,6 +1636,9 @@ class FirebaseMessagingService implements MessagingService {
         batch.update(convRef, convUpdate);
       }
       await batch.commit();
+      if (sessionId === this.sessionId && stageField && this.latestConvData) {
+        this.latestConvData = {...this.latestConvData, [stageField]: true};
+      }
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, messagesPath);
     }
@@ -1260,23 +1658,16 @@ class FirebaseMessagingService implements MessagingService {
     const pending = loadPendingReplies(sessionId);
     let pendingStage = loadPendingStage(sessionId);
 
-    if (pending.length === 0 && !pendingStage) {
-      try {
-        const convSnap = await getDocFromServer(
-          doc(db, 'conversations', sessionId),
-        );
-        if (
-          convSnap.exists() &&
-          convSnap.data().messageCount > 0 &&
-          convSnap.data().welcomeSent !== true &&
-          !convSnap.data().lastCallAt
-        ) {
-          pendingStage = 'welcome';
-          savePendingStage(sessionId, 'welcome');
-        }
-      } catch {
-        // Ignore network check failures
-      }
+    if (
+      pending.length === 0 &&
+      !pendingStage &&
+      this.latestConvData &&
+      Number(this.latestConvData.messageCount) > 0 &&
+      this.latestConvData.welcomeSent !== true &&
+      !this.latestConvData.lastCallAt
+    ) {
+      pendingStage = 'welcome';
+      savePendingStage(sessionId, 'welcome');
     }
 
     if (pending.length === 0 && !pendingStage) return;
@@ -1367,6 +1758,7 @@ class FirebaseMessagingService implements MessagingService {
     sessionId: string,
     key: SequenceKey,
     existingReservationId?: string,
+    knownWelcomeSent?: boolean,
   ): Promise<void> {
     const epoch = this.sequenceEpoch;
     const reservationId = existingReservationId || createSafeId('seqres');
@@ -1397,15 +1789,27 @@ class FirebaseMessagingService implements MessagingService {
           effectiveKey === 'codePrompt' ||
           effectiveKey === 'postCodeReply';
         if (requiresWelcomeFirst) {
-          try {
-            const convSnap = await getDocFromServer(
-              doc(db, 'conversations', sessionId),
-            );
-            if (convSnap.exists() && convSnap.data().welcomeSent !== true) {
+          if (knownWelcomeSent === false) {
+            effectiveKey = 'welcome';
+          } else if (
+            knownWelcomeSent === undefined &&
+            sessionId === this.sessionId &&
+            this.latestConvData
+          ) {
+            if (this.latestConvData.welcomeSent !== true) {
               effectiveKey = 'welcome';
             }
-          } catch {
-            // Proceed if server check unavailable
+          } else if (knownWelcomeSent === undefined) {
+            try {
+              const convSnap = await getDoc(
+                doc(db, 'conversations', sessionId),
+              );
+              if (convSnap.exists() && convSnap.data().welcomeSent !== true) {
+                effectiveKey = 'welcome';
+              }
+            } catch {
+              // Proceed if check unavailable
+            }
           }
         }
 
@@ -1494,7 +1898,7 @@ class FirebaseMessagingService implements MessagingService {
             entry.item,
             entry.messageKind,
             entry.msgId,
-            true,
+            false,
             isFinalItem,
           );
 
@@ -1582,7 +1986,7 @@ class FirebaseMessagingService implements MessagingService {
     );
 
     const existingChunks = await getDocs(
-      collection(db, `audioFiles/${storageId}/chunks`),
+      query(collection(db, `audioFiles/${storageId}/chunks`), limit(1)),
     );
     if (existingChunks.empty) {
       const blob = await getAudioBlob(storageId);
@@ -1653,28 +2057,146 @@ class FirebaseMessagingService implements MessagingService {
       }
       this.activeSequenceReservations.clear();
       this.setRemoteTyping(false);
+      this.syncedMessages = [];
+      this.latestConvData = null;
+      this.latestConvExists = false;
     }
-    savePendingReplies(sessionId, []);
-    savePendingStage(sessionId, null);
+    await clearCustomerLocalHistory(sessionId);
 
     const messagesPath = `conversations/${sessionId}/messages`;
     try {
-      const snap = await getDocs(collection(db, messagesPath));
-      const batch = writeBatch(db);
-      snap.docs.forEach((d) => {
-        batch.delete(d.ref);
-      });
-      batch.delete(doc(db, 'conversations', sessionId));
-      await batch.commit();
+      const snap = await getDocs(query(collection(db, messagesPath), limit(300)));
+      const voiceIds: string[] = [];
+      for (let i = 0; i < snap.docs.length; i += 400) {
+        const batch = writeBatch(db);
+        const slice = snap.docs.slice(i, i + 400);
+        slice.forEach((d) => {
+          const audioId = d.data()?.audioId;
+          if (typeof audioId === 'string' && audioId.startsWith('voice_')) {
+            voiceIds.push(audioId);
+          }
+          batch.delete(d.ref);
+        });
+        if (i + 400 >= snap.docs.length) {
+          batch.delete(doc(db, 'conversations', sessionId));
+        }
+        await batch.commit();
+      }
+      if (snap.empty) {
+        const batch = writeBatch(db);
+        batch.delete(doc(db, 'conversations', sessionId));
+        await batch.commit();
+      }
+      if (voiceIds.length > 0) {
+        await this.deleteCustomerVoiceAudioChunks(db, voiceIds);
+      }
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, messagesPath);
     }
   }
 
+  private getSequenceCacheKey(key: SequenceKey): string {
+    return `${SEQUENCE_CACHE_PREFIX}${activeFirebaseConfig.projectId}_${key}`;
+  }
+
+  private stripSequenceAudioUrls(cfg: WelcomeConfig): WelcomeConfig {
+    return {
+      enabled: cfg.enabled,
+      messages: cfg.messages.map((m) => ({
+        ...m,
+        audio: m.audio ? {...m.audio, url: undefined} : undefined,
+      })),
+    };
+  }
+
+  private writeSequenceCache(key: SequenceKey, cfg: WelcomeConfig): void {
+    const clean = this.stripSequenceAudioUrls(cfg);
+    const cachedAt = Date.now();
+    this.sequenceMemoryCache.set(this.getSequenceCacheKey(key), {
+      config: clean,
+      cachedAt,
+    });
+    try {
+      window.localStorage.setItem(
+        this.getSequenceCacheKey(key),
+        JSON.stringify({config: clean, cachedAt}),
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  private readSequenceCache(key: SequenceKey): WelcomeConfig | null {
+    const cacheKey = this.getSequenceCacheKey(key);
+    const mem = this.sequenceMemoryCache.get(cacheKey);
+    if (mem && Date.now() - mem.cachedAt < SEQUENCE_CACHE_TTL_MS) {
+      return mem.config;
+    }
+    try {
+      const raw = window.localStorage.getItem(cacheKey);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as {
+        config?: WelcomeConfig;
+        cachedAt?: number;
+      };
+      if (
+        parsed?.config &&
+        typeof parsed.cachedAt === 'number' &&
+        Date.now() - parsed.cachedAt < SEQUENCE_CACHE_TTL_MS
+      ) {
+        this.sequenceMemoryCache.set(cacheKey, {
+          config: parsed.config,
+          cachedAt: parsed.cachedAt,
+        });
+        return parsed.config;
+      }
+    } catch {
+      // Ignore malformed cache
+    }
+    return null;
+  }
+
+  private async hydrateSequenceAudioUrls(
+    cfg: WelcomeConfig,
+    resolveAudioUrls: boolean,
+  ): Promise<WelcomeConfig> {
+    if (!resolveAudioUrls) return cfg;
+    const messages = await Promise.all(
+      cfg.messages.map(async (item) => {
+        if (item.type === 'audio' && item.audio?.storageId && !item.audio.url) {
+          let url: string | undefined;
+          try {
+            url =
+              (await resolveFirestoreAudioUrl(
+                item.audio.storageId,
+                item.audio.mimeType,
+              )) ?? undefined;
+          } catch {
+            url = undefined;
+          }
+          return {
+            ...item,
+            audio: {...item.audio, url},
+          };
+        }
+        return item;
+      }),
+    );
+    return {enabled: cfg.enabled, messages};
+  }
+
   async getSequenceConfig(
     key: SequenceKey,
     resolveAudioUrls = true,
+    forceRefresh = false,
   ): Promise<WelcomeConfig> {
+    if (!forceRefresh) {
+      const cached = this.readSequenceCache(key);
+      if (cached) {
+        return this.hydrateSequenceAudioUrls(cached, resolveAudioUrls);
+      }
+    }
+
     const settingsPath = `settings/${key}`;
     const itemsPath = `settings/${key}/items`;
     try {
@@ -1683,18 +2205,20 @@ class FirebaseMessagingService implements MessagingService {
 
       let settingsSnap;
       let itemsSnap;
-      try {
-        settingsSnap = await getDocFromServer(settingsRef);
-        itemsSnap = await getDocsFromServer(itemsQuery);
-      } catch (serverErr) {
-        if (!isNetworkUnavailableError(serverErr)) {
-          throw serverErr;
+      if (forceRefresh) {
+        try {
+          settingsSnap = await getDocFromServer(settingsRef);
+          itemsSnap = await getDocsFromServer(itemsQuery);
+        } catch (serverErr) {
+          if (!isNetworkUnavailableError(serverErr)) {
+            throw serverErr;
+          }
+          settingsSnap = await getDoc(settingsRef);
+          itemsSnap = await getDocs(itemsQuery);
         }
+      } else {
         settingsSnap = await getDoc(settingsRef);
         itemsSnap = await getDocs(itemsQuery);
-        if (!settingsSnap.exists() && itemsSnap.empty) {
-          throw serverErr;
-        }
       }
 
       const enabled =
@@ -1702,47 +2226,36 @@ class FirebaseMessagingService implements MessagingService {
           ? settingsSnap.data().enabled
           : true;
 
-      const messages: WelcomeMessageItem[] = await Promise.all(
-        itemsSnap.docs.map(async (itemDoc) => {
-          const d = itemDoc.data();
-          const type = d.type === 'audio' ? 'audio' : 'text';
-          const text = typeof d.text === 'string' ? d.text : '';
-          let audio: WelcomeMessageItem['audio'];
+      const rawMessages: WelcomeMessageItem[] = itemsSnap.docs.map((itemDoc) => {
+        const d = itemDoc.data();
+        const type = d.type === 'audio' ? 'audio' : 'text';
+        const text = typeof d.text === 'string' ? d.text : '';
+        let audio: WelcomeMessageItem['audio'];
 
-          if (type === 'audio' && typeof d.audioId === 'string' && d.audioId) {
-            const mimeType =
-              typeof d.mimeType === 'string' ? d.mimeType : 'audio/mpeg';
-            let url: string | undefined;
-            if (resolveAudioUrls) {
-              try {
-                url =
-                  (await resolveFirestoreAudioUrl(d.audioId, mimeType)) ??
-                  undefined;
-              } catch {
-                url = undefined;
-              }
-            }
-            audio = {
-              storageId: d.audioId,
-              fileName:
-                typeof d.fileName === 'string' ? d.fileName : 'Audio recording',
-              mimeType,
-              durationSec:
-                typeof d.durationSec === 'number' ? d.durationSec : 1,
-              url,
-            };
-          }
-
-          return {
-            id: itemDoc.id,
-            type,
-            text,
-            audio,
+        if (type === 'audio' && typeof d.audioId === 'string' && d.audioId) {
+          const mimeType =
+            typeof d.mimeType === 'string' ? d.mimeType : 'audio/mpeg';
+          audio = {
+            storageId: d.audioId,
+            fileName:
+              typeof d.fileName === 'string' ? d.fileName : 'Audio recording',
+            mimeType,
+            durationSec:
+              typeof d.durationSec === 'number' ? d.durationSec : 1,
           };
-        }),
-      );
+        }
 
-      return {enabled, messages};
+        return {
+          id: itemDoc.id,
+          type,
+          text,
+          audio,
+        };
+      });
+
+      const baseConfig: WelcomeConfig = {enabled, messages: rawMessages};
+      this.writeSequenceCache(key, baseConfig);
+      return this.hydrateSequenceAudioUrls(baseConfig, resolveAudioUrls);
     } catch (error) {
       handleFirestoreError(error, OperationType.GET, settingsPath);
     }
@@ -1759,7 +2272,10 @@ class FirebaseMessagingService implements MessagingService {
       for (const item of config.messages) {
         if (item.type === 'audio' && item.audio?.storageId) {
           const existingChunks = await getDocs(
-            collection(db, `audioFiles/${item.audio.storageId}/chunks`),
+            query(
+              collection(db, `audioFiles/${item.audio.storageId}/chunks`),
+              limit(1),
+            ),
           );
           if (existingChunks.empty) {
             const blob = await getAudioBlob(item.audio.storageId);
@@ -1810,7 +2326,8 @@ class FirebaseMessagingService implements MessagingService {
       });
 
       await batch.commit();
-      return await this.getSequenceConfig(key);
+      this.writeSequenceCache(key, config);
+      return this.hydrateSequenceAudioUrls(config, true);
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, settingsPath);
     }
@@ -1927,7 +2444,7 @@ class FirebaseMessagingService implements MessagingService {
     try {
       if (videoId) {
         const existingChunks = await getDocs(
-          collection(db, `videoFiles/${videoId}/chunks`),
+          query(collection(db, `videoFiles/${videoId}/chunks`), limit(1)),
         );
         if (existingChunks.empty) {
           const blob = await getMediaBlob(videoId);
@@ -1948,24 +2465,30 @@ class FirebaseMessagingService implements MessagingService {
         updatedAt: serverTimestamp(),
       });
 
-      const saved = await this.getWelcomeCallConfig();
+      const savedBase: WelcomeCallConfig = {
+        enabled: Boolean(config.enabled),
+        videoId,
+        videoFileName,
+        videoMimeType,
+        videoDurationSec,
+        callDurationSec,
+        ringDurationSec,
+      };
       try {
-        const cacheCopy: WelcomeCallConfig = {
-          enabled: saved.enabled,
-          videoId: saved.videoId,
-          videoFileName: saved.videoFileName,
-          videoMimeType: saved.videoMimeType,
-          videoDurationSec: saved.videoDurationSec,
-          callDurationSec: saved.callDurationSec,
-          ringDurationSec: saved.ringDurationSec,
-        };
         window.localStorage.setItem(
           WELCOME_CALL_CACHE_KEY,
-          JSON.stringify(cacheCopy),
+          JSON.stringify({...savedBase, _fetchedAt: Date.now()}),
         );
       } catch {
         // Ignore storage quota errors
       }
+      const videoUrl = videoId
+        ? ((await resolveFirestoreVideoUrl(videoId, videoMimeType).catch(
+            () => undefined,
+          )) ?? undefined)
+        : undefined;
+      const saved: WelcomeCallConfig = {...savedBase, videoUrl};
+      this.welcomeCallListeners.forEach((cb) => cb(saved));
       return saved;
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
@@ -1975,13 +2498,20 @@ class FirebaseMessagingService implements MessagingService {
   subscribeWelcomeCallConfig(
     listener: (config: WelcomeCallConfig) => void,
   ): UnsubscribeFn {
+    this.welcomeCallListeners.add(listener);
     let active = true;
+    let isCacheFresh = false;
+
     try {
       const cachedRaw = window.localStorage.getItem(WELCOME_CALL_CACHE_KEY);
       if (cachedRaw) {
-        const parsed = this.parseWelcomeCallDoc(
-          JSON.parse(cachedRaw) as DocumentData,
-        );
+        const rawObj = JSON.parse(cachedRaw) as DocumentData & {
+          _fetchedAt?: number;
+        };
+        const parsed = this.parseWelcomeCallDoc(rawObj);
+        isCacheFresh =
+          typeof rawObj._fetchedAt === 'number' &&
+          Date.now() - rawObj._fetchedAt < SETTINGS_CACHE_TTL_MS;
         listener(parsed);
         if (parsed.videoId) {
           void resolveFirestoreVideoUrl(parsed.videoId, parsed.videoMimeType)
@@ -1997,57 +2527,61 @@ class FirebaseMessagingService implements MessagingService {
       // Ignore malformed cache
     }
 
-    const callRef = doc(db, 'settings', 'welcomeCall');
-    const unsub = onSnapshot(
-      callRef,
-      (snap) => {
-        const parsed = this.parseWelcomeCallDoc(
-          snap.exists() ? snap.data() : undefined,
-        );
-        try {
-          window.localStorage.setItem(
-            WELCOME_CALL_CACHE_KEY,
-            JSON.stringify(parsed),
+    if (!isCacheFresh) {
+      void getDoc(doc(db, 'settings', 'welcomeCall'))
+        .then((snap) => {
+          if (!active) return;
+          const parsed = this.parseWelcomeCallDoc(
+            snap.exists() ? snap.data() : undefined,
           );
-        } catch {
-          // Ignore storage quota errors
-        }
-        listener(parsed);
-        if (parsed.videoId) {
-          void resolveFirestoreVideoUrl(parsed.videoId, parsed.videoMimeType)
-            .then((url) => {
-              if (active && url) {
-                listener({...parsed, videoUrl: url});
-              }
-            })
-            .catch(() => {});
-        }
-      },
-      () => {
-        // Keep cached or default welcome call config if offline
-      },
-    );
+          try {
+            window.localStorage.setItem(
+              WELCOME_CALL_CACHE_KEY,
+              JSON.stringify({...parsed, _fetchedAt: Date.now()}),
+            );
+          } catch {
+            // Ignore storage quota errors
+          }
+          this.welcomeCallListeners.forEach((cb) => cb(parsed));
+          if (parsed.videoId) {
+            void resolveFirestoreVideoUrl(parsed.videoId, parsed.videoMimeType)
+              .then((url) => {
+                if (active && url) {
+                  this.welcomeCallListeners.forEach((cb) =>
+                    cb({...parsed, videoUrl: url}),
+                  );
+                }
+              })
+              .catch(() => {});
+          }
+        })
+        .catch(() => {
+          // Keep cached or default welcome call config if offline
+        });
+    }
 
     return () => {
       active = false;
-      unsub();
+      this.welcomeCallListeners.delete(listener);
     };
   }
 
   async hasCompletedFourReplies(): Promise<boolean> {
+    if (this.latestConvData) {
+      return Boolean(
+        this.latestConvData.welcomeSent &&
+          this.latestConvData.secondReplySent &&
+          this.latestConvData.thirdReplySent &&
+          this.latestConvData.fourthReplySent,
+      );
+    }
     const convRef = doc(db, 'conversations', this.sessionId);
     try {
-      let snap;
-      try {
-        snap = await getDocFromServer(convRef);
-      } catch (serverErr) {
-        if (!isNetworkUnavailableError(serverErr)) {
-          throw serverErr;
-        }
-        snap = await getDoc(convRef);
-      }
+      const snap = await getDoc(convRef);
       if (!snap.exists()) return false;
       const d = snap.data();
+      this.latestConvExists = true;
+      this.latestConvData = d;
       return Boolean(
         d.welcomeSent &&
           d.secondReplySent &&
@@ -2067,6 +2601,18 @@ class FirebaseMessagingService implements MessagingService {
       }
     } catch {
       // Ignore storage access errors
+    }
+
+    if (this.hasServerConvSnapshot) {
+      const used = Boolean(this.latestConvData?.welcomeCallUsed);
+      if (used) {
+        try {
+          window.localStorage.setItem(cacheKey, '1');
+        } catch {
+          // Ignore storage access errors
+        }
+      }
+      return used;
     }
 
     try {
@@ -2091,6 +2637,9 @@ class FirebaseMessagingService implements MessagingService {
       window.localStorage.setItem(cacheKey, '1');
     } catch {
       // Ignore storage access errors
+    }
+    if (this.latestConvData) {
+      this.latestConvData = {...this.latestConvData, welcomeCallUsed: true};
     }
 
     try {
@@ -2118,11 +2667,16 @@ class FirebaseMessagingService implements MessagingService {
     const convRef = doc(db, 'conversations', this.sessionId);
     try {
       await this.ensureConversationDoc();
-      const snap = await getDoc(convRef);
-      const prevUnread =
-        snap.exists() && typeof snap.data().unreadByAdmin === 'number'
-          ? snap.data().unreadByAdmin
-          : 0;
+      let prevUnread = 0;
+      if (this.latestConvData && typeof this.latestConvData.unreadByAdmin === 'number') {
+        prevUnread = this.latestConvData.unreadByAdmin;
+      } else {
+        const snap = await getDoc(convRef);
+        prevUnread =
+          snap.exists() && typeof snap.data().unreadByAdmin === 'number'
+            ? snap.data().unreadByAdmin
+            : 0;
+      }
 
       await updateDoc(convRef, {
         submittedCode: cleanCode,
@@ -2140,9 +2694,18 @@ class FirebaseMessagingService implements MessagingService {
 
   async getActiveCustomCall(): Promise<CustomCustomerCall | null> {
     try {
-      const snap = await getDoc(doc(db, 'conversations', this.sessionId));
-      if (!snap.exists()) return null;
-      const d = snap.data();
+      let d: Record<string, unknown> | undefined;
+      if (this.hasServerConvSnapshot) {
+        d = this.latestConvData ?? undefined;
+      } else {
+        const snap = await getDoc(doc(db, 'conversations', this.sessionId));
+        if (snap.exists()) {
+          d = snap.data();
+          this.latestConvExists = true;
+          this.latestConvData = d;
+        }
+      }
+      if (!d) return null;
       if (d.codeStatus !== 'approved' || d.customCallUsed) {
         return null;
       }
@@ -2186,6 +2749,9 @@ class FirebaseMessagingService implements MessagingService {
 
   async markCustomCallUsed(): Promise<void> {
     const convPath = `conversations/${this.sessionId}`;
+    if (this.latestConvData) {
+      this.latestConvData = {...this.latestConvData, customCallUsed: true};
+    }
     try {
       await updateDoc(doc(db, 'conversations', this.sessionId), {
         customCallUsed: true,
@@ -2217,7 +2783,7 @@ class FirebaseMessagingService implements MessagingService {
 
     try {
       const existingChunks = await getDocs(
-        collection(db, `videoFiles/${videoId}/chunks`),
+        query(collection(db, `videoFiles/${videoId}/chunks`), limit(1)),
       );
       if (existingChunks.empty) {
         const blob = await getMediaBlob(videoId);
@@ -2311,10 +2877,19 @@ class FirebaseMessagingService implements MessagingService {
   subscribeBrandProfile(
     listener: (profile: BrandProfile) => void,
   ): UnsubscribeFn {
+    this.brandListeners.add(listener);
+    let active = true;
+    let isCacheFresh = false;
+
     try {
       const cachedRaw = window.localStorage.getItem(BRAND_CACHE_KEY);
       if (cachedRaw) {
-        const parsed = JSON.parse(cachedRaw) as Partial<BrandProfile>;
+        const parsed = JSON.parse(cachedRaw) as Partial<BrandProfile> & {
+          _fetchedAt?: number;
+        };
+        isCacheFresh =
+          typeof parsed._fetchedAt === 'number' &&
+          Date.now() - parsed._fetchedAt < SETTINGS_CACHE_TTL_MS;
         listener({
           displayName:
             typeof parsed.displayName === 'string' ? parsed.displayName : '',
@@ -2331,33 +2906,41 @@ class FirebaseMessagingService implements MessagingService {
       // Ignore malformed cache
     }
 
-    const brandingRef = doc(db, 'settings', 'branding');
-    return onSnapshot(
-      brandingRef,
-      (snap) => {
-        const data = snap.exists() ? snap.data() : {};
-        const next: BrandProfile = {
-          displayName:
-            typeof data.displayName === 'string' ? data.displayName : '',
-          appName: typeof data.appName === 'string' ? data.appName : '',
-          logoDataUrl:
-            typeof data.logoDataUrl === 'string' ? data.logoDataUrl : '',
-          appIconDataUrl:
-            typeof data.appIconDataUrl === 'string'
-              ? data.appIconDataUrl
-              : '',
-        };
-        try {
-          window.localStorage.setItem(BRAND_CACHE_KEY, JSON.stringify(next));
-        } catch {
-          // Ignore storage quota errors
-        }
-        listener(next);
-      },
-      () => {
-        // Keep cached or default branding if network/rules prevent read
-      },
-    );
+    if (!isCacheFresh) {
+      void getDoc(doc(db, 'settings', 'branding'))
+        .then((snap) => {
+          if (!active) return;
+          const data = snap.exists() ? snap.data() : {};
+          const next: BrandProfile = {
+            displayName:
+              typeof data.displayName === 'string' ? data.displayName : '',
+            appName: typeof data.appName === 'string' ? data.appName : '',
+            logoDataUrl:
+              typeof data.logoDataUrl === 'string' ? data.logoDataUrl : '',
+            appIconDataUrl:
+              typeof data.appIconDataUrl === 'string'
+                ? data.appIconDataUrl
+                : '',
+          };
+          try {
+            window.localStorage.setItem(
+              BRAND_CACHE_KEY,
+              JSON.stringify({...next, _fetchedAt: Date.now()}),
+            );
+          } catch {
+            // Ignore storage quota errors
+          }
+          this.brandListeners.forEach((cb) => cb(next));
+        })
+        .catch(() => {
+          // Keep cached or default branding if network/rules prevent read
+        });
+    }
+
+    return () => {
+      active = false;
+      this.brandListeners.delete(listener);
+    };
   }
 
   async saveBrandProfile(profile: BrandProfile): Promise<BrandProfile> {
@@ -2395,10 +2978,14 @@ class FirebaseMessagingService implements MessagingService {
         appIconDataUrl,
       };
       try {
-        window.localStorage.setItem(BRAND_CACHE_KEY, JSON.stringify(saved));
+        window.localStorage.setItem(
+          BRAND_CACHE_KEY,
+          JSON.stringify({...saved, _fetchedAt: Date.now()}),
+        );
       } catch {
         // Ignore storage quota errors
       }
+      this.brandListeners.forEach((cb) => cb(saved));
       return saved;
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
@@ -2464,7 +3051,11 @@ class FirebaseMessagingService implements MessagingService {
     onError?: (error: Error) => void,
   ): UnsubscribeFn {
     const path = 'pwaInstalls';
-    const q = query(collection(db, path), orderBy('updatedAt', 'desc'));
+    const q = query(
+      collection(db, path),
+      orderBy('updatedAt', 'desc'),
+      limit(250),
+    );
 
     return onSnapshot(
       q,
@@ -2505,6 +3096,310 @@ class FirebaseMessagingService implements MessagingService {
         }
       },
     );
+  }
+
+  private async purgeExpiredOnStandbyViaRest(
+    conn: FirebaseConnectionProfile,
+    idToken: string,
+    cutoffIso: string,
+  ): Promise<ServerCleanupResult> {
+    const dbId = conn.firestoreDatabaseId?.trim() || '(default)';
+    const baseUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(conn.projectId)}/databases/${encodeURIComponent(dbId)}/documents`;
+    const headers = {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json',
+    };
+
+    const queryRes = await fetch(`${baseUrl}:runQuery`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{collectionId: 'conversations'}],
+          where: {
+            fieldFilter: {
+              field: {fieldPath: 'updatedAt'},
+              op: 'LESS_THAN_OR_EQUAL',
+              value: {timestampValue: cutoffIso},
+            },
+          },
+          limit: 50,
+        },
+      }),
+    });
+
+    if (!queryRes.ok) {
+      const errBody = await queryRes.json().catch(() => ({}));
+      const errMsg =
+        (errBody as {error?: {message?: string}})?.error?.message ||
+        `HTTP ${queryRes.status}`;
+      if (queryRes.status === 401 || queryRes.status === 403) {
+        return {
+          projectId: conn.projectId,
+          label: conn.label,
+          deletedConversations: 0,
+          deletedMessages: 0,
+          status: 'auth_needed',
+          error: errMsg,
+        };
+      }
+      throw new Error(errMsg);
+    }
+
+    const rows = (await queryRes.json()) as Array<{
+      document?: {name?: string};
+    }>;
+    const convDocNames = rows
+      .map((r) => r.document?.name)
+      .filter((n): n is string => Boolean(n));
+
+    let deletedConversations = 0;
+    let deletedMessages = 0;
+    const allDeleteDocNames: string[] = [];
+
+    for (const convName of convDocNames) {
+      const convShortPath = convName.split('/documents/')[1];
+      if (!convShortPath) continue;
+      const msgsRes = await fetch(
+        `${baseUrl}/${convShortPath}/messages?pageSize=300`,
+        {headers},
+      );
+      if (msgsRes.ok) {
+        const msgsPayload = (await msgsRes.json()) as {
+          documents?: Array<{
+            name?: string;
+            fields?: {audioId?: {stringValue?: string}};
+          }>;
+        };
+        const msgDocs = msgsPayload.documents ?? [];
+        for (const msgDoc of msgDocs) {
+          if (msgDoc.name) {
+            allDeleteDocNames.push(msgDoc.name);
+            deletedMessages += 1;
+          }
+          const audioId = msgDoc.fields?.audioId?.stringValue;
+          if (audioId && audioId.startsWith('voice_')) {
+            const chunksRes = await fetch(
+              `${baseUrl}/audioFiles/${encodeURIComponent(audioId)}/chunks?pageSize=100`,
+              {headers},
+            );
+            if (chunksRes.ok) {
+              const chunksPayload = (await chunksRes.json()) as {
+                documents?: Array<{name?: string}>;
+              };
+              for (const ch of chunksPayload.documents ?? []) {
+                if (ch.name) allDeleteDocNames.push(ch.name);
+              }
+            }
+          }
+        }
+      }
+      allDeleteDocNames.push(convName);
+      deletedConversations += 1;
+    }
+
+    for (let i = 0; i < allDeleteDocNames.length; i += 400) {
+      const slice = allDeleteDocNames.slice(i, i + 400);
+      await fetch(`${baseUrl}:commit`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          writes: slice.map((docName) => ({delete: docName})),
+        }),
+      });
+    }
+
+    return {
+      projectId: conn.projectId,
+      label: conn.label,
+      deletedConversations,
+      deletedMessages,
+      status: 'cleaned',
+    };
+  }
+
+  async purgeExpiredConversationsAllServers(options?: {
+    force?: boolean;
+    authTokensByProject?: Record<string, string>;
+  }): Promise<ServerCleanupReport> {
+    const force = Boolean(options?.force);
+    const authTokensByProject = options?.authTokensByProject ?? {};
+    const cutoffMs = Date.now() - MESSAGE_RETENTION_MS;
+    const cutoffTs = Timestamp.fromMillis(cutoffMs);
+    const cutoffIso = new Date(cutoffMs).toISOString();
+
+    const registry = loadCachedRegistry();
+    const activeDbId = activeFirebaseConfig.firestoreDatabaseId || '(default)';
+    const seen = new Set<string>();
+    const targets: FirebaseConnectionProfile[] = [];
+    for (const c of [
+      registry.activeConfig,
+      ...registry.connections,
+      activeFirebaseConfig,
+    ]) {
+      const dbId = c.firestoreDatabaseId || '(default)';
+      const key = `${c.projectId}::${dbId}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        targets.push(c);
+      }
+    }
+
+    const results: ServerCleanupResult[] = [];
+    let totalDeletedConversations = 0;
+    let totalDeletedMessages = 0;
+
+    for (const conn of targets) {
+      const dbId = conn.firestoreDatabaseId || '(default)';
+      const isActiveServer =
+        conn.projectId === activeFirebaseConfig.projectId && dbId === activeDbId;
+      const sweepKey = `${ADMIN_SWEEP_TS_PREFIX}${conn.projectId}_${dbId}`;
+
+      if (!force) {
+        try {
+          const lastSweep = Number(window.localStorage.getItem(sweepKey) || '0');
+          if (lastSweep > 0 && Date.now() - lastSweep < ADMIN_SWEEP_COOLDOWN_MS) {
+            results.push({
+              projectId: conn.projectId,
+              label: conn.label,
+              deletedConversations: 0,
+              deletedMessages: 0,
+              status: 'skipped_recent',
+            });
+            continue;
+          }
+        } catch {
+          // Proceed
+        }
+      }
+
+      if (isActiveServer) {
+        try {
+          const expiredConvs = await getDocs(
+            query(
+              collection(db, 'conversations'),
+              where('updatedAt', '<=', cutoffTs),
+              limit(50),
+            ),
+          );
+          let deletedConversations = 0;
+          let deletedMessages = 0;
+
+          for (const convDoc of expiredConvs.docs) {
+            const convId = convDoc.id;
+            const msgsSnap = await getDocs(
+              query(
+                collection(db, `conversations/${convId}/messages`),
+                limit(300),
+              ),
+            );
+            const voiceIds: string[] = [];
+            for (let i = 0; i < msgsSnap.docs.length; i += 400) {
+              const slice = msgsSnap.docs.slice(i, i + 400);
+              const batch = writeBatch(db);
+              slice.forEach((m) => {
+                const audioId = m.data()?.audioId;
+                if (typeof audioId === 'string' && audioId.startsWith('voice_')) {
+                  voiceIds.push(audioId);
+                }
+                batch.delete(m.ref);
+                deletedMessages += 1;
+              });
+              if (i + 400 >= msgsSnap.docs.length) {
+                batch.delete(convDoc.ref);
+              }
+              await batch.commit();
+            }
+            if (msgsSnap.empty) {
+              const batch = writeBatch(db);
+              batch.delete(convDoc.ref);
+              await batch.commit();
+            }
+            if (voiceIds.length > 0) {
+              await this.deleteCustomerVoiceAudioChunks(db, voiceIds);
+            }
+            if (convId === this.sessionId) {
+              this.syncedMessages = [];
+              this.latestConvData = null;
+              this.latestConvExists = false;
+              await clearCustomerLocalHistory(convId);
+              await this.emitCustomerMessages();
+            }
+            deletedConversations += 1;
+          }
+
+          try {
+            window.localStorage.setItem(sweepKey, String(Date.now()));
+          } catch {
+            // Ignore storage errors
+          }
+
+          totalDeletedConversations += deletedConversations;
+          totalDeletedMessages += deletedMessages;
+          results.push({
+            projectId: conn.projectId,
+            label: conn.label,
+            deletedConversations,
+            deletedMessages,
+            status: 'cleaned',
+          });
+        } catch (err) {
+          results.push({
+            projectId: conn.projectId,
+            label: conn.label,
+            deletedConversations: 0,
+            deletedMessages: 0,
+            status: 'error',
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      } else {
+        const token = authTokensByProject[conn.projectId];
+        if (!token) {
+          results.push({
+            projectId: conn.projectId,
+            label: conn.label,
+            deletedConversations: 0,
+            deletedMessages: 0,
+            status: 'auth_needed',
+          });
+          continue;
+        }
+        try {
+          const res = await this.purgeExpiredOnStandbyViaRest(
+            conn,
+            token,
+            cutoffIso,
+          );
+          if (res.status === 'cleaned') {
+            try {
+              window.localStorage.setItem(sweepKey, String(Date.now()));
+            } catch {
+              // Ignore storage errors
+            }
+            totalDeletedConversations += res.deletedConversations;
+            totalDeletedMessages += res.deletedMessages;
+          }
+          results.push(res);
+        } catch (err) {
+          results.push({
+            projectId: conn.projectId,
+            label: conn.label,
+            deletedConversations: 0,
+            deletedMessages: 0,
+            status: 'error',
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+    }
+
+    return {
+      ranAt: Date.now(),
+      results,
+      totalDeletedConversations,
+      totalDeletedMessages,
+    };
   }
 }
 

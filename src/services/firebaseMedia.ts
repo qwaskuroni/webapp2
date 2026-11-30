@@ -81,9 +81,12 @@ export async function uploadAudioToFirestore(
     handleFirestoreError(error, OperationType.WRITE, chunksPath);
   }
 
+  missingAudioCache.delete(audioId);
   return localUrl;
 }
 
+const NEGATIVE_CACHE_TTL_MS = 2 * 60 * 1000;
+const missingAudioCache = new Map<string, number>();
 const pendingDownloads = new Map<string, Promise<string | null>>();
 
 /**
@@ -97,6 +100,11 @@ export async function resolveFirestoreAudioUrl(
   const cached = await getAudioUrl(audioId);
   if (cached) return cached;
 
+  const missingAt = missingAudioCache.get(audioId);
+  if (missingAt && Date.now() - missingAt < NEGATIVE_CACHE_TTL_MS) {
+    return null;
+  }
+
   const existingPromise = pendingDownloads.get(audioId);
   if (existingPromise) return existingPromise;
 
@@ -105,7 +113,10 @@ export async function resolveFirestoreAudioUrl(
     try {
       const q = query(collection(db, chunksPath), orderBy('index', 'asc'));
       const snap = await getDocs(q);
-      if (snap.empty) return null;
+      if (snap.empty) {
+        missingAudioCache.set(audioId, Date.now());
+        return null;
+      }
 
       let mimeType = fallbackMimeType;
       const parts: string[] = [];
@@ -119,7 +130,11 @@ export async function resolveFirestoreAudioUrl(
         }
       });
 
-      if (parts.length === 0) return null;
+      if (parts.length === 0) {
+        missingAudioCache.set(audioId, Date.now());
+        return null;
+      }
+      missingAudioCache.delete(audioId);
       const blob = base64ToBlob(parts.join(''), mimeType);
       return await saveAudioBlob(audioId, blob);
     } catch (error) {
@@ -133,6 +148,7 @@ export async function resolveFirestoreAudioUrl(
   return task;
 }
 
+const missingVideoCache = new Map<string, number>();
 const pendingVideoDownloads = new Map<string, Promise<string | null>>();
 
 /**
@@ -178,6 +194,7 @@ export async function uploadVideoToFirestore(
     handleFirestoreError(error, OperationType.WRITE, chunksPath);
   }
 
+  missingVideoCache.delete(videoId);
   return localUrl;
 }
 
@@ -192,6 +209,11 @@ export async function resolveFirestoreVideoUrl(
   const cached = await getMediaUrl(videoId);
   if (cached) return cached;
 
+  const missingAt = missingVideoCache.get(videoId);
+  if (missingAt && Date.now() - missingAt < NEGATIVE_CACHE_TTL_MS) {
+    return null;
+  }
+
   const existingPromise = pendingVideoDownloads.get(videoId);
   if (existingPromise) return existingPromise;
 
@@ -200,7 +222,10 @@ export async function resolveFirestoreVideoUrl(
     try {
       const q = query(collection(db, chunksPath), orderBy('index', 'asc'));
       const snap = await getDocs(q);
-      if (snap.empty) return null;
+      if (snap.empty) {
+        missingVideoCache.set(videoId, Date.now());
+        return null;
+      }
 
       let mimeType = fallbackMimeType;
       const parts: string[] = [];
@@ -214,7 +239,11 @@ export async function resolveFirestoreVideoUrl(
         }
       });
 
-      if (parts.length === 0) return null;
+      if (parts.length === 0) {
+        missingVideoCache.set(videoId, Date.now());
+        return null;
+      }
+      missingVideoCache.delete(videoId);
       const blob = base64ToBlob(parts.join(''), mimeType);
       return await saveMediaBlob(videoId, blob);
     } catch (error) {

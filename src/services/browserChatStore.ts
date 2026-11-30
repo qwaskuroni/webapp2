@@ -1,9 +1,13 @@
 import type {ChatMessage, SendMessagePayload} from '../types/chat';
+import type {FirebaseConnectionProfile} from './firebaseConnections';
 import {getAudioUrl} from './mediaStorage';
+
+export const MESSAGE_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 const SESSION_KEY = 'chat_customer_session_id_v1';
 const INSTALL_ID_KEY = 'chat_pwa_install_id_v1';
 const SESSION_PROJECT_PREFIX = 'chat_session_project_v1_';
+const SESSION_PROFILES_PREFIX = 'chat_session_profiles_v1_';
 const CACHE_DB_NAME = 'chat_browser_store_v1';
 const MESSAGES_STORE = 'messages_cache';
 const ARCHIVE_STORE = 'archived_messages_cache';
@@ -228,6 +232,33 @@ export function getOrCreatePwaInstallId(): string {
   return created;
 }
 
+export function isExpiredTimestamp(
+  timestampMs: number,
+  nowMs = Date.now(),
+): boolean {
+  return (
+    Number.isFinite(timestampMs) &&
+    timestampMs > 0 &&
+    nowMs - timestampMs >= MESSAGE_RETENTION_MS
+  );
+}
+
+export function pruneExpiredMessages(
+  messages: ChatMessage[],
+  nowMs = Date.now(),
+): {kept: ChatMessage[]; expired: ChatMessage[]} {
+  const kept: ChatMessage[] = [];
+  const expired: ChatMessage[] = [];
+  for (const msg of messages) {
+    if (isExpiredTimestamp(msg.timestamp, nowMs)) {
+      expired.push(msg);
+    } else {
+      kept.push(msg);
+    }
+  }
+  return {kept, expired};
+}
+
 function stripEphemeralBlobUrls(messages: ChatMessage[]): ChatMessage[] {
   return messages.map((msg) => ({
     ...msg,
@@ -244,15 +275,20 @@ export async function saveCachedMessages(
   sessionId: string,
   messages: ChatMessage[],
 ): Promise<void> {
-  const sanitized = stripEphemeralBlobUrls(messages);
+  const {kept} = pruneExpiredMessages(messages);
+  const sanitized = stripEphemeralBlobUrls(kept);
   await idbSet(MESSAGES_STORE, sessionId, sanitized);
 
   try {
-    const compact = sanitized.slice(-150);
-    window.localStorage.setItem(
-      `chat_cache_${sessionId}`,
-      JSON.stringify(compact),
-    );
+    if (sanitized.length === 0) {
+      window.localStorage.removeItem(`chat_cache_${sessionId}`);
+    } else {
+      const compact = sanitized.slice(-150);
+      window.localStorage.setItem(
+        `chat_cache_${sessionId}`,
+        JSON.stringify(compact),
+      );
+    }
   } catch {
     // Ignore localStorage quota errors when large images are cached in IndexedDB
   }
@@ -301,7 +337,13 @@ export async function loadCachedMessages(
     }
   }
 
-  return hydrateMessageMediaUrls(raw ?? []);
+  const list = raw ?? [];
+  const {kept, expired} = pruneExpiredMessages(list);
+  if (expired.length > 0) {
+    await saveCachedMessages(sessionId, kept);
+  }
+
+  return hydrateMessageMediaUrls(kept);
 }
 
 export async function loadArchivedMessages(
@@ -326,7 +368,26 @@ export async function loadArchivedMessages(
     }
   }
 
-  return hydrateMessageMediaUrls(raw ?? []);
+  const list = raw ?? [];
+  const {kept, expired} = pruneExpiredMessages(list);
+  if (expired.length > 0) {
+    const sanitized = stripEphemeralBlobUrls(kept);
+    await idbSet(ARCHIVE_STORE, sessionId, sanitized);
+    try {
+      if (sanitized.length === 0) {
+        window.localStorage.removeItem(`chat_archive_${sessionId}`);
+      } else {
+        window.localStorage.setItem(
+          `chat_archive_${sessionId}`,
+          JSON.stringify(sanitized.slice(-200)),
+        );
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  return hydrateMessageMediaUrls(kept);
 }
 
 export async function appendArchivedMessages(
@@ -346,18 +407,23 @@ export async function appendArchivedMessages(
     byId.set(msg.id, msg);
   }
 
-  const merged = stripEphemeralBlobUrls(
+  const {kept} = pruneExpiredMessages(
     Array.from(byId.values()).sort((a, b) => a.timestamp - b.timestamp),
   );
+  const merged = stripEphemeralBlobUrls(kept);
 
   await idbSet(ARCHIVE_STORE, sessionId, merged);
 
   try {
-    const compact = merged.slice(-200);
-    window.localStorage.setItem(
-      `chat_archive_${sessionId}`,
-      JSON.stringify(compact),
-    );
+    if (merged.length === 0) {
+      window.localStorage.removeItem(`chat_archive_${sessionId}`);
+    } else {
+      const compact = merged.slice(-200);
+      window.localStorage.setItem(
+        `chat_archive_${sessionId}`,
+        JSON.stringify(compact),
+      );
+    }
   } catch {
     // Ignore localStorage quota errors when archived images are stored in IndexedDB
   }
@@ -419,25 +485,96 @@ export async function syncSessionFirebaseProject(
   }
 }
 
-export async function loadOutboxQueue(
+export async function recordSessionFirebaseConnection(
   sessionId: string,
-): Promise<QueuedOutgoingMessage[]> {
-  const idbList = await idbGet<QueuedOutgoingMessage[]>(OUTBOX_STORE, sessionId);
-  if (Array.isArray(idbList)) {
-    return idbList;
-  }
+  profile: FirebaseConnectionProfile,
+): Promise<void> {
+  if (!sessionId || !profile?.projectId) return;
+  const key = `${SESSION_PROFILES_PREFIX}${sessionId}`;
+  const existing = await getRecordedSessionFirebaseConnections(sessionId);
+  const dbId = profile.firestoreDatabaseId || '(default)';
+  const idx = existing.findIndex(
+    (p) =>
+      p.projectId === profile.projectId &&
+      (p.firestoreDatabaseId || '(default)') === dbId,
+  );
+  const next =
+    idx >= 0
+      ? existing.map((p, i) => (i === idx ? profile : p))
+      : [...existing, profile];
   try {
-    const lsRaw = window.localStorage.getItem(`chat_outbox_${sessionId}`);
+    window.localStorage.setItem(key, JSON.stringify(next));
+  } catch {
+    // Ignore localStorage quota errors
+  }
+  await idbSet(META_STORE, key, next);
+}
+
+export async function getRecordedSessionFirebaseConnections(
+  sessionId: string,
+): Promise<FirebaseConnectionProfile[]> {
+  const key = `${SESSION_PROFILES_PREFIX}${sessionId}`;
+  try {
+    const lsRaw = window.localStorage.getItem(key);
     if (lsRaw) {
       const parsed = JSON.parse(lsRaw);
       if (Array.isArray(parsed)) {
-        return parsed as QueuedOutgoingMessage[];
+        return parsed as FirebaseConnectionProfile[];
       }
     }
   } catch {
-    // Ignore malformed localStorage outbox
+    // Fallback to IndexedDB
   }
-  return [];
+  const fromIdb = await idbGet<FirebaseConnectionProfile[]>(META_STORE, key);
+  return Array.isArray(fromIdb) ? fromIdb : [];
+}
+
+export async function clearCustomerLocalHistory(
+  sessionId: string,
+): Promise<void> {
+  await Promise.all([
+    idbSet(MESSAGES_STORE, sessionId, []),
+    idbSet(ARCHIVE_STORE, sessionId, []),
+    idbSet(OUTBOX_STORE, sessionId, []),
+  ]);
+  try {
+    window.localStorage.removeItem(`chat_cache_${sessionId}`);
+    window.localStorage.removeItem(`chat_archive_${sessionId}`);
+    window.localStorage.removeItem(`chat_outbox_${sessionId}`);
+    window.localStorage.removeItem(`chat_pending_replies_v1_${sessionId}`);
+    window.localStorage.removeItem(`chat_pending_stage_v1_${sessionId}`);
+    window.localStorage.removeItem(`chat_welcome_call_used_v1_${sessionId}`);
+  } catch {
+    // Ignore storage removal errors
+  }
+}
+
+export async function loadOutboxQueue(
+  sessionId: string,
+): Promise<QueuedOutgoingMessage[]> {
+  let list: QueuedOutgoingMessage[] | null = await idbGet<
+    QueuedOutgoingMessage[]
+  >(OUTBOX_STORE, sessionId);
+  if (!Array.isArray(list)) {
+    try {
+      const lsRaw = window.localStorage.getItem(`chat_outbox_${sessionId}`);
+      if (lsRaw) {
+        const parsed = JSON.parse(lsRaw);
+        if (Array.isArray(parsed)) {
+          list = parsed as QueuedOutgoingMessage[];
+        }
+      }
+    } catch {
+      list = null;
+    }
+  }
+  const rawList = list ?? [];
+  const now = Date.now();
+  const kept = rawList.filter((item) => !isExpiredTimestamp(item.createdAt, now));
+  if (kept.length !== rawList.length) {
+    await saveOutboxQueue(sessionId, kept);
+  }
+  return kept;
 }
 
 async function saveOutboxQueue(
@@ -446,10 +583,14 @@ async function saveOutboxQueue(
 ): Promise<void> {
   await idbSet(OUTBOX_STORE, sessionId, queue);
   try {
-    window.localStorage.setItem(
-      `chat_outbox_${sessionId}`,
-      JSON.stringify(queue),
-    );
+    if (queue.length === 0) {
+      window.localStorage.removeItem(`chat_outbox_${sessionId}`);
+    } else {
+      window.localStorage.setItem(
+        `chat_outbox_${sessionId}`,
+        JSON.stringify(queue),
+      );
+    }
   } catch {
     // Ignore localStorage quota limits
   }

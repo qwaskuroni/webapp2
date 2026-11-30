@@ -94,7 +94,9 @@ export default function App() {
     window.addEventListener('focus', onFocusOrVisible);
     document.addEventListener('visibilitychange', onFocusOrVisible);
     const timer = window.setInterval(() => {
-      triggerActiveConnectionSyncCheck();
+      if (document.visibilityState === 'visible') {
+        triggerActiveConnectionSyncCheck();
+      }
     }, 45_000);
     return () => {
       window.removeEventListener('focus', onFocusOrVisible);

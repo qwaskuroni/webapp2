@@ -87,9 +87,13 @@ export interface FirestoreErrorInfo {
 }
 
 let failoverCheckInFlight = false;
+let lastFailoverCheckAt = 0;
 
-export function triggerActiveConnectionSyncCheck(): void {
+export function triggerActiveConnectionSyncCheck(force = false): void {
   if (typeof window === 'undefined' || failoverCheckInFlight) return;
+  const now = Date.now();
+  if (!force && now - lastFailoverCheckAt < 30_000) return;
+  lastFailoverCheckAt = now;
   failoverCheckInFlight = true;
   void checkRemoteActiveConnectionChanged(
     activeFirebaseConfig.projectId,
@@ -137,6 +141,18 @@ export async function performFullSystemRefresh(): Promise<void> {
   try {
     window.localStorage.removeItem('chat_brand_profile_v1');
     window.localStorage.removeItem('chat_welcome_call_config_v1');
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const k = window.localStorage.key(i);
+      if (
+        k &&
+        (k.startsWith('chat_seq_cfg_v1_') ||
+          k.startsWith('chat_fb_conn_tested_v1_'))
+      ) {
+        keysToRemove.push(k);
+      }
+    }
+    keysToRemove.forEach((k) => window.localStorage.removeItem(k));
   } catch {
     // Ignore localStorage cleanup errors
   }
@@ -273,12 +289,33 @@ export function isAdminUser(user: User | null): boolean {
 }
 
 let connectionTested = false;
+const CONNECTION_TEST_TTL_MS = 6 * 60 * 60 * 1000;
 
 export async function testConnection(): Promise<void> {
   if (connectionTested) return;
   connectionTested = true;
+
+  const cacheKey = `chat_fb_conn_tested_v1_${activeFirebaseConfig.projectId}`;
+  try {
+    if (typeof window !== 'undefined') {
+      const lastTested = Number(window.localStorage.getItem(cacheKey) || '0');
+      if (lastTested > 0 && Date.now() - lastTested < CONNECTION_TEST_TTL_MS) {
+        return;
+      }
+    }
+  } catch {
+    // Proceed with connection test
+  }
+
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem(cacheKey, String(Date.now()));
+      }
+    } catch {
+      // Ignore storage errors
+    }
   } catch (error) {
     if (
       error instanceof Error &&

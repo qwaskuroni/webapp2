@@ -491,7 +491,13 @@ service cloud.firestore {
             )
           )
         );
-      allow delete: if isAdmin() && isValidSessionId(sessionId);
+      allow delete: if isValidSessionId(sessionId) && (
+        isAdmin() ||
+        (
+          existing().updatedAt is timestamp &&
+          existing().updatedAt <= request.time - duration.value(24, 'h')
+        )
+      );
 
       match /messages/{messageId} {
         allow get: if isValidSessionId(sessionId) && isValidId(messageId);
@@ -566,7 +572,13 @@ service cloud.firestore {
               incoming().status in ['sent', 'delivered', 'seen']
             )
           );
-        allow delete: if isAdmin() && isValidSessionId(sessionId) && isValidId(messageId);
+        allow delete: if isValidSessionId(sessionId) && isValidId(messageId) && (
+          isAdmin() ||
+          (
+            existing().createdAt is timestamp &&
+            existing().createdAt <= request.time - duration.value(24, 'h')
+          )
+        );
       }
     }
 
@@ -577,7 +589,14 @@ service cloud.firestore {
       allow create: if isValidId(audioId) &&
         isValidId(chunkId) &&
         isValidAudioChunk(incoming());
-      allow delete: if isAdmin() && isValidId(audioId) && isValidId(chunkId);
+      allow delete: if isValidId(audioId) && isValidId(chunkId) && (
+        isAdmin() ||
+        (
+          audioId.matches('^voice_.*') &&
+          existing().createdAt is timestamp &&
+          existing().createdAt <= request.time - duration.value(24, 'h')
+        )
+      );
     }
 
     // Chunked video storage for welcome and custom video calls

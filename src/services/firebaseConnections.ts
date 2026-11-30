@@ -236,18 +236,23 @@ export async function bootstrapFirebaseConfig(): Promise<FirebaseConnectionProfi
   return getBootstrappedFirebaseConfig();
 }
 
+let remoteApiUnavailable = false;
+
 export async function checkRemoteActiveConnectionChanged(
   currentProjectId: string,
   currentDatabaseId: string,
 ): Promise<boolean> {
-  if (typeof window === 'undefined') return false;
+  if (typeof window === 'undefined' || remoteApiUnavailable) return false;
   try {
     const res = await fetch('/api/firebase-connections', {
       method: 'GET',
       headers: {Accept: 'application/json'},
       cache: 'no-store',
     });
-    if (!res.ok || !isJsonResponse(res)) return false;
+    if (!res.ok || !isJsonResponse(res)) {
+      remoteApiUnavailable = true;
+      return false;
+    }
     const data = (await res.json()) as FirebaseConnectionsRegistry;
     if (!data?.activeConfig?.projectId) return false;
     const nextDbId = data.activeConfig.firestoreDatabaseId || '(default)';
