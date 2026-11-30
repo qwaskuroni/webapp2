@@ -61,6 +61,7 @@ import {
   deleteFirebaseConnection,
   fetchFirebaseConnections,
   fetchFirestoreRulesText,
+  getBundledFirestoreRulesText,
   loadCachedRegistry,
   parseFirebaseConfigSnippet,
   signInWithSavedFirebaseConnection,
@@ -197,6 +198,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const [copiedHelperKey, setCopiedHelperKey] = useState<
     'domain' | 'rules' | null
   >(null);
+  const [showRulesPreview, setShowRulesPreview] = useState(false);
   const [standbyAdminTokens, setStandbyAdminTokens] = useState<
     Record<string, string>
   >({});
@@ -1032,10 +1034,33 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     }
   };
 
+  const copyTextSynchronously = (text: string): boolean => {
+    if (typeof document === 'undefined') return false;
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.setAttribute('readonly', '');
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      textarea.style.left = '-9999px';
+      document.body.appendChild(textarea);
+      textarea.focus();
+      textarea.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(textarea);
+      return ok;
+    } catch {
+      return false;
+    }
+  };
+
   const handleCopyHostname = async () => {
     const host = typeof window !== 'undefined' ? window.location.hostname : '';
     if (!host) return;
-    await navigator.clipboard.writeText(host).catch(() => {});
+    const copied = copyTextSynchronously(host);
+    if (!copied && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(host).catch(() => {});
+    }
     setCopiedHelperKey('domain');
     window.setTimeout(() => setCopiedHelperKey(null), 2000);
   };
@@ -1043,17 +1068,50 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const handleCopyFirestoreRules = async () => {
     setFbActionError(null);
     try {
-      const rules = await fetchFirestoreRulesText();
-      await navigator.clipboard.writeText(rules);
+      const bundled = getBundledFirestoreRulesText();
+      const rules = bundled || (await fetchFirestoreRulesText());
+      let copied = false;
+      if (navigator.clipboard?.writeText && bundled) {
+        try {
+          await navigator.clipboard.writeText(rules);
+          copied = true;
+        } catch {
+          copied = copyTextSynchronously(rules);
+        }
+      } else {
+        copied = copyTextSynchronously(rules);
+        if (!copied && navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(rules);
+          copied = true;
+        }
+      }
+      if (!copied) {
+        setShowRulesPreview(true);
+        throw new Error(
+          'Clipboard blocked by browser. Tap "View Rules" below to select and copy manually.',
+        );
+      }
       setCopiedHelperKey('rules');
       window.setTimeout(() => setCopiedHelperKey(null), 2500);
     } catch (err) {
+      setShowRulesPreview(true);
       setFbActionError(
         err instanceof Error
           ? err.message
-          : 'Could not copy firestore.rules.',
+          : 'Could not copy firestore.rules. Use the Rules box below to copy manually.',
       );
     }
+  };
+
+  const handleRetryFirebaseLoad = async () => {
+    try {
+      if (auth.currentUser) {
+        await auth.currentUser.getIdToken(true);
+      }
+    } catch {
+      // Proceed with reload attempt
+    }
+    setReloadNonce((n) => n + 1);
   };
 
   const cleanupAdminRecording = () => {
@@ -2360,18 +2418,31 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                         'Missing or insufficient permissions',
                       ) ||
                         firebaseLoadError.includes('permission-denied')) && (
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyFirestoreRules()}
-                          className="min-h-[38px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white flex items-center gap-1.5 shrink-0 transition-colors whitespace-nowrap"
-                        >
-                          <Copy className="w-3.5 h-3.5" />
-                          <span>
-                            {copiedHelperKey === 'rules'
-                              ? 'Rules Copied!'
-                              : 'Copy firestore.rules'}
-                          </span>
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyFirestoreRules()}
+                            className="min-h-[38px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white flex items-center gap-1.5 shrink-0 transition-colors whitespace-nowrap"
+                          >
+                            <Copy className="w-3.5 h-3.5" />
+                            <span>
+                              {copiedHelperKey === 'rules'
+                                ? 'Rules Copied!'
+                                : 'Copy firestore.rules'}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setShowRulesPreview((prev) => !prev)
+                            }
+                            className="min-h-[38px] px-3 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-medium text-white flex items-center gap-1.5 shrink-0 transition-colors whitespace-nowrap"
+                          >
+                            <span>
+                              {showRulesPreview ? 'Hide Rules' : 'View Rules'}
+                            </span>
+                          </button>
+                        </>
                       )}
                       <button
                         type="button"
@@ -2383,7 +2454,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                       </button>
                       <button
                         type="button"
-                        onClick={() => setReloadNonce((n) => n + 1)}
+                        onClick={() => void handleRetryFirebaseLoad()}
                         className="min-h-[38px] px-3 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 text-xs font-semibold text-rose-100 flex items-center gap-1.5 shrink-0 transition-colors"
                       >
                         <RefreshCw className="w-3.5 h-3.5" />
@@ -2391,6 +2462,20 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                       </button>
                     </div>
                   </div>
+                  {showRulesPreview && (
+                    <div className="mt-3 pt-3 border-t border-rose-500/25 space-y-2">
+                      <p className="text-[11px] text-rose-100/90">
+                        Paste all of this into Firebase Console → Firestore Database → Rules → Publish (admin: {ADMIN_EMAIL}):
+                      </p>
+                      <textarea
+                        readOnly
+                        rows={7}
+                        value={getBundledFirestoreRulesText()}
+                        onFocus={(e) => e.currentTarget.select()}
+                        className="w-full rounded-xl bg-[#0B0D11] border border-white/10 p-2.5 text-[11px] font-mono text-[#E5E7EB]"
+                      />
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -2458,7 +2543,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                     </div>
 
                     {installsError ? (
-                      <div className="px-4 py-3 text-xs text-amber-200 bg-amber-500/10">
+                      <div className="px-4 py-3 text-xs text-amber-200 bg-amber-500/10 break-all">
                         Publish the updated Firestore rules to view install
                         analytics ({installsError}).
                       </div>
@@ -5065,7 +5150,25 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                             : 'Copy firestore.rules'}
                         </span>
                       </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setShowRulesPreview((prev) => !prev)}
+                        className="min-h-[38px] px-3 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-xs font-medium text-[#E5E7EB] transition-colors"
+                      >
+                        {showRulesPreview ? 'Hide Rules' : 'View Rules'}
+                      </button>
                     </div>
+
+                    {showRulesPreview && (
+                      <textarea
+                        readOnly
+                        rows={7}
+                        value={getBundledFirestoreRulesText()}
+                        onFocus={(e) => e.currentTarget.select()}
+                        className="w-full rounded-xl bg-[#0B0D11] border border-white/10 p-2.5 text-[11px] font-mono text-[#E5E7EB]"
+                      />
+                    )}
                   </section>
                 </div>
               )}

@@ -482,7 +482,14 @@ export async function deleteFirebaseConnection(
   return deleteConnectionLocally(id);
 }
 
+export function getBundledFirestoreRulesText(): string {
+  return firestoreRulesRaw || '';
+}
+
 export async function fetchFirestoreRulesText(): Promise<string> {
+  if (firestoreRulesRaw) {
+    return firestoreRulesRaw;
+  }
   try {
     const res = await fetch('/api/firestore-rules', {
       method: 'GET',
@@ -497,9 +504,6 @@ export async function fetchFirestoreRulesText(): Promise<string> {
     }
   } catch {
     // Fallback to bundled firestore.rules text on static hosting
-  }
-  if (firestoreRulesRaw) {
-    return firestoreRulesRaw;
   }
   throw new Error('Could not load firestore.rules.');
 }

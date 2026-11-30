@@ -30,14 +30,19 @@ service cloud.firestore {
 
     function isAdmin() {
       return isSignedIn() && (
-        (request.auth.token.email == 'waskuroni59@gmail.com' && request.auth.token.email_verified == true) ||
+        ('email' in request.auth.token &&
+          request.auth.token.email is string &&
+          request.auth.token.email.lower() == 'waskuroni59@gmail.com' &&
+          request.auth.token.email_verified == true) ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
 
     function isAdminIdentity() {
       return isSignedIn() &&
-        request.auth.token.email == 'waskuroni59@gmail.com' &&
+        'email' in request.auth.token &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == 'waskuroni59@gmail.com' &&
         request.auth.token.email_verified == true;
     }
 
