@@ -147,7 +147,8 @@ export async function performFullSystemRefresh(): Promise<void> {
       if (
         k &&
         (k.startsWith('chat_seq_cfg_v1_') ||
-          k.startsWith('chat_fb_conn_tested_v1_'))
+          k.startsWith('chat_fb_conn_tested_v1_') ||
+          k.startsWith('chat_video_gallery_v1_'))
       ) {
         keysToRemove.push(k);
       }

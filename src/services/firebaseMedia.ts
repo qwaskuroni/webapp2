@@ -12,7 +12,13 @@ import {
   db,
   handleFirestoreError,
 } from '../config/firebase';
-import {getAudioUrl, getMediaUrl, saveAudioBlob, saveMediaBlob} from './mediaStorage';
+import {
+  deleteMediaBlob,
+  getAudioUrl,
+  getMediaUrl,
+  saveAudioBlob,
+  saveMediaBlob,
+} from './mediaStorage';
 
 const CHUNK_SIZE = 320_000;
 
@@ -255,6 +261,94 @@ export async function resolveFirestoreVideoUrl(
 
   pendingVideoDownloads.set(videoId, task);
   return task;
+}
+
+/**
+ * Deletes all Firestore chunks and local cached blob for a videoId.
+ */
+export async function deleteVideoFromFirestore(videoId: string): Promise<void> {
+  const safeId = videoId.trim();
+  if (!safeId) return;
+  const chunksPath = `videoFiles/${safeId}/chunks`;
+  try {
+    const snap = await getDocs(collection(db, chunksPath));
+    for (let i = 0; i < snap.docs.length; i += 400) {
+      const batch = writeBatch(db);
+      snap.docs.slice(i, i + 400).forEach((d) => batch.delete(d.ref));
+      await batch.commit();
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, chunksPath);
+  }
+  missingVideoCache.set(safeId, Date.now());
+  await deleteMediaBlob(safeId);
+}
+
+/**
+ * Captures a compact JPEG thumbnail frame from a local video URL.
+ */
+export function captureVideoThumbnail(url: string): Promise<string> {
+  return new Promise((resolve) => {
+    const video = document.createElement('video');
+    let settled = false;
+
+    const finish = (dataUrl: string) => {
+      if (settled) return;
+      settled = true;
+      video.removeAttribute('src');
+      video.load();
+      resolve(dataUrl);
+    };
+
+    const captureFrame = () => {
+      try {
+        const vw = video.videoWidth || 320;
+        const vh = video.videoHeight || 240;
+        const maxDim = 320;
+        const scale = Math.min(1, maxDim / Math.max(vw, vh));
+        const width = Math.max(1, Math.round(vw * scale));
+        const height = Math.max(1, Math.round(vh * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          finish('');
+          return;
+        }
+        ctx.drawImage(video, 0, 0, width, height);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.72);
+        finish(dataUrl.length <= 180_000 ? dataUrl : '');
+      } catch {
+        finish('');
+      }
+    };
+
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'metadata';
+
+    video.onloadedmetadata = () => {
+      const targetTime =
+        Number.isFinite(video.duration) && video.duration > 0.6
+          ? Math.min(0.8, video.duration * 0.15)
+          : 0;
+      if (targetTime > 0) {
+        video.currentTime = targetTime;
+      } else {
+        captureFrame();
+      }
+    };
+    video.onseeked = captureFrame;
+    video.onloadeddata = () => {
+      if (video.currentTime === 0) {
+        captureFrame();
+      }
+    };
+    video.onerror = () => finish('');
+    window.setTimeout(() => finish(''), 4500);
+    video.src = url;
+  });
 }
 
 /**

@@ -2,6 +2,7 @@ import {deleteApp, initializeApp} from 'firebase/app';
 import {
   Timestamp,
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocFromServer,
@@ -48,6 +49,7 @@ import type {
   ServerCleanupReport,
   ServerCleanupResult,
   UnsubscribeFn,
+  VideoGalleryItem,
   WelcomeCallConfig,
   WelcomeConfig,
   WelcomeMessageItem,
@@ -56,6 +58,7 @@ import {
   compressAppIconPngForFirestore,
   compressImageForFirestore,
   compressLogoForFirestore,
+  deleteVideoFromFirestore,
   resolveFirestoreAudioUrl,
   resolveFirestoreVideoUrl,
   uploadAudioToFirestore,
@@ -99,8 +102,11 @@ const PWA_INSTALL_SYNCED_PREFIX = 'chat_pwa_install_synced_v1_';
 const SEQUENCE_CACHE_PREFIX = 'chat_seq_cfg_v1_';
 const ADMIN_SWEEP_TS_PREFIX = 'chat_admin_24h_sweep_v1_';
 const CUSTOMER_MULTI_CLEANUP_PREFIX = 'chat_multi_cleanup_v1_';
+const VIDEO_GALLERY_CACHE_PREFIX = 'chat_video_gallery_v1_';
+const VIDEO_GALLERY_LOCAL_PREFIX = 'chat_video_gallery_local_v1_';
 
 const SEQUENCE_CACHE_TTL_MS = 15 * 60 * 1000;
+const VIDEO_GALLERY_CACHE_TTL_MS = 15 * 60 * 1000;
 const SETTINGS_CACHE_TTL_MS = 5 * 60 * 1000;
 const ADMIN_SWEEP_COOLDOWN_MS = 60 * 60 * 1000;
 const CUSTOMER_MULTI_CLEANUP_COOLDOWN_MS = 6 * 60 * 60 * 1000;
@@ -453,6 +459,10 @@ class FirebaseMessagingService implements MessagingService {
   private sequenceMemoryCache = new Map<
     string,
     {config: WelcomeConfig; cachedAt: number}
+  >();
+  private videoGalleryMemoryCache = new Map<
+    string,
+    {items: VideoGalleryItem[]; cachedAt: number}
   >();
   private latestConvData: Record<string, unknown> | null = null;
   private latestConvExists: boolean | null = null;
@@ -2789,6 +2799,10 @@ class FirebaseMessagingService implements MessagingService {
         const blob = await getMediaBlob(videoId);
         if (blob) {
           await uploadVideoToFirestore(videoId, blob, videoMimeType);
+        } else {
+          throw new Error(
+            'Selected video is not available in Firebase. Please upload it again to the gallery.',
+          );
         }
       }
 
@@ -3400,6 +3414,353 @@ class FirebaseMessagingService implements MessagingService {
       totalDeletedConversations,
       totalDeletedMessages,
     };
+  }
+
+  private getVideoGalleryCacheKey(): string {
+    return `${VIDEO_GALLERY_CACHE_PREFIX}${activeFirebaseConfig.projectId}`;
+  }
+
+  private getVideoGalleryLocalKey(): string {
+    return `${VIDEO_GALLERY_LOCAL_PREFIX}${activeFirebaseConfig.projectId}`;
+  }
+
+  private isPermissionDeniedError(err: unknown): boolean {
+    const msg = err instanceof Error ? err.message : String(err);
+    const code = (err as {code?: unknown})?.code;
+    return (
+      code === 'permission-denied' ||
+      msg.includes('permission-denied') ||
+      msg.includes('Missing or insufficient permissions')
+    );
+  }
+
+  private parseVideoGalleryItem(
+    videoId: string,
+    d: DocumentData,
+  ): VideoGalleryItem {
+    return {
+      videoId: typeof d.videoId === 'string' && d.videoId ? d.videoId : videoId,
+      title:
+        typeof d.title === 'string' && d.title.trim()
+          ? d.title.trim()
+          : typeof d.fileName === 'string' && d.fileName.trim()
+            ? d.fileName.trim()
+            : 'Saved Video',
+      fileName: typeof d.fileName === 'string' ? d.fileName : 'video.mp4',
+      mimeType:
+        typeof d.mimeType === 'string' && d.mimeType ? d.mimeType : 'video/mp4',
+      durationSec:
+        typeof d.durationSec === 'number' && Number.isFinite(d.durationSec)
+          ? Math.max(0, Math.round(d.durationSec))
+          : 0,
+      sizeBytes:
+        typeof d.sizeBytes === 'number' && Number.isFinite(d.sizeBytes)
+          ? Math.max(0, Math.round(d.sizeBytes))
+          : 0,
+      thumbnailDataUrl:
+        typeof d.thumbnailDataUrl === 'string' ? d.thumbnailDataUrl : undefined,
+      createdAt: d.createdAt ? toTimestampMs(d.createdAt) : Date.now(),
+      updatedAt: d.updatedAt ? toTimestampMs(d.updatedAt) : Date.now(),
+    };
+  }
+
+  private readVideoGalleryLocalFallback(): VideoGalleryItem[] {
+    try {
+      const raw = window.localStorage.getItem(this.getVideoGalleryLocalKey());
+      if (!raw) return [];
+      const parsed = JSON.parse(raw) as VideoGalleryItem[];
+      return Array.isArray(parsed) ? parsed.filter((x) => x?.videoId) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private writeVideoGalleryLocalFallback(items: VideoGalleryItem[]): void {
+    const bounded = items.slice(0, 60);
+    try {
+      window.localStorage.setItem(
+        this.getVideoGalleryLocalKey(),
+        JSON.stringify(bounded),
+      );
+    } catch {
+      try {
+        const compact = bounded.map((item) => ({
+          ...item,
+          thumbnailDataUrl: undefined,
+        }));
+        window.localStorage.setItem(
+          this.getVideoGalleryLocalKey(),
+          JSON.stringify(compact),
+        );
+      } catch {
+        // Ignore storage quota errors
+      }
+    }
+  }
+
+  private readVideoGalleryCache(): VideoGalleryItem[] | null {
+    const cacheKey = this.getVideoGalleryCacheKey();
+    const mem = this.videoGalleryMemoryCache.get(cacheKey);
+    if (mem && Date.now() - mem.cachedAt < VIDEO_GALLERY_CACHE_TTL_MS) {
+      return mem.items;
+    }
+    try {
+      const raw = window.localStorage.getItem(cacheKey);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as {
+        items?: VideoGalleryItem[];
+        cachedAt?: number;
+      };
+      if (
+        Array.isArray(parsed?.items) &&
+        typeof parsed.cachedAt === 'number' &&
+        Date.now() - parsed.cachedAt < VIDEO_GALLERY_CACHE_TTL_MS
+      ) {
+        this.videoGalleryMemoryCache.set(cacheKey, {
+          items: parsed.items,
+          cachedAt: parsed.cachedAt,
+        });
+        return parsed.items;
+      }
+    } catch {
+      // Ignore malformed cache
+    }
+    return null;
+  }
+
+  private writeVideoGalleryCache(items: VideoGalleryItem[]): void {
+    const cacheKey = this.getVideoGalleryCacheKey();
+    const cachedAt = Date.now();
+    this.videoGalleryMemoryCache.set(cacheKey, {items, cachedAt});
+    try {
+      window.localStorage.setItem(
+        cacheKey,
+        JSON.stringify({items: items.slice(0, 60), cachedAt}),
+      );
+    } catch {
+      try {
+        const compact = items.slice(0, 60).map((item) => ({
+          ...item,
+          thumbnailDataUrl: undefined,
+        }));
+        window.localStorage.setItem(
+          cacheKey,
+          JSON.stringify({items: compact, cachedAt}),
+        );
+      } catch {
+        // Ignore storage quota errors
+      }
+    }
+  }
+
+  private mergeGalleryLists(
+    remote: VideoGalleryItem[],
+    local: VideoGalleryItem[],
+  ): VideoGalleryItem[] {
+    const map = new Map<string, VideoGalleryItem>();
+    for (const item of local) {
+      map.set(item.videoId, item);
+    }
+    for (const item of remote) {
+      map.set(item.videoId, item);
+    }
+    return Array.from(map.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  async getVideoGallery(forceRefresh = false): Promise<{
+    items: VideoGalleryItem[];
+    rulesWarning: string | null;
+  }> {
+    const localItems = this.readVideoGalleryLocalFallback();
+    if (!forceRefresh) {
+      const cached = this.readVideoGalleryCache();
+      if (cached) {
+        return {
+          items: this.mergeGalleryLists(cached, localItems),
+          rulesWarning: null,
+        };
+      }
+    }
+
+    const galleryPath = 'videoGallery';
+    try {
+      const q = query(
+        collection(db, galleryPath),
+        orderBy('updatedAt', 'desc'),
+        limit(100),
+      );
+      const snap = forceRefresh
+        ? await getDocsFromServer(q).catch((err) => {
+            if (isNetworkUnavailableError(err)) return getDocs(q);
+            throw err;
+          })
+        : await getDocs(q);
+
+      const remoteItems = snap.docs.map((d) =>
+        this.parseVideoGalleryItem(d.id, d.data()),
+      );
+      const merged = this.mergeGalleryLists(remoteItems, localItems);
+      this.writeVideoGalleryCache(merged);
+      return {items: merged, rulesWarning: null};
+    } catch (error) {
+      if (this.isPermissionDeniedError(error)) {
+        return {
+          items: [...localItems].sort((a, b) => b.updatedAt - a.updatedAt),
+          rulesWarning:
+            'Publish the updated firestore.rules from Firebase Connections to sync your Video Gallery across devices.',
+        };
+      }
+      if (isNetworkUnavailableError(error)) {
+        return {
+          items: [...localItems].sort((a, b) => b.updatedAt - a.updatedAt),
+          rulesWarning: null,
+        };
+      }
+      handleFirestoreError(error, OperationType.LIST, galleryPath);
+    }
+  }
+
+  async saveVideoGalleryItem(
+    input: Omit<VideoGalleryItem, 'createdAt' | 'updatedAt'>,
+  ): Promise<{item: VideoGalleryItem; rulesWarning: string | null}> {
+    const videoId = input.videoId.trim();
+    if (!videoId) {
+      throw new Error('Missing video identifier.');
+    }
+    const fileName = (input.fileName || 'video.mp4').trim().slice(0, 200) || 'video.mp4';
+    const rawTitle = (input.title || fileName.replace(/\.[^.]+$/, '') || 'Saved Video')
+      .trim()
+      .slice(0, 120);
+    const title = rawTitle || 'Saved Video';
+    const mimeType = (input.mimeType || 'video/mp4').trim().slice(0, 100) || 'video/mp4';
+    const durationSec = Math.max(0, Math.min(3600, Math.round(input.durationSec || 0)));
+    const sizeBytes = Math.max(
+      0,
+      Math.min(104_857_600, Math.round(input.sizeBytes || 0)),
+    );
+    const thumbnailDataUrl =
+      typeof input.thumbnailDataUrl === 'string' &&
+      input.thumbnailDataUrl.length > 0 &&
+      input.thumbnailDataUrl.length <= 200_000
+        ? input.thumbnailDataUrl
+        : undefined;
+
+    const now = Date.now();
+    const existingLocal = this.readVideoGalleryLocalFallback();
+    const prevLocal = existingLocal.find((x) => x.videoId === videoId);
+    const savedItem: VideoGalleryItem = {
+      videoId,
+      title,
+      fileName,
+      mimeType,
+      durationSec,
+      sizeBytes,
+      thumbnailDataUrl: thumbnailDataUrl ?? prevLocal?.thumbnailDataUrl,
+      createdAt: prevLocal?.createdAt ?? now,
+      updatedAt: now,
+    };
+
+    const nextLocal = this.mergeGalleryLists([savedItem], existingLocal);
+    this.writeVideoGalleryLocalFallback(nextLocal);
+    const cached = this.readVideoGalleryCache() ?? [];
+    this.writeVideoGalleryCache(this.mergeGalleryLists([savedItem], cached));
+
+    const itemPath = `videoGallery/${videoId}`;
+    try {
+      const ref = doc(db, 'videoGallery', videoId);
+      const existingDoc = await getDoc(ref);
+      const payload: Record<string, unknown> = {
+        videoId,
+        title,
+        fileName,
+        mimeType,
+        durationSec,
+        sizeBytes,
+        createdAt: existingDoc.exists()
+          ? existingDoc.data().createdAt
+          : serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (savedItem.thumbnailDataUrl) {
+        payload.thumbnailDataUrl = savedItem.thumbnailDataUrl;
+      }
+      await setDoc(ref, payload);
+      return {item: savedItem, rulesWarning: null};
+    } catch (error) {
+      if (this.isPermissionDeniedError(error)) {
+        return {
+          item: savedItem,
+          rulesWarning:
+            'Video saved on this browser. Publish updated firestore.rules from Firebase Connections to sync Gallery across devices.',
+        };
+      }
+      handleFirestoreError(error, OperationType.WRITE, itemPath);
+    }
+  }
+
+  async renameVideoGalleryItem(videoId: string, title: string): Promise<void> {
+    const safeId = videoId.trim();
+    const nextTitle = title.trim().slice(0, 120);
+    if (!safeId || !nextTitle) return;
+
+    const now = Date.now();
+    const localItems = this.readVideoGalleryLocalFallback().map((item) =>
+      item.videoId === safeId
+        ? {...item, title: nextTitle, updatedAt: now}
+        : item,
+    );
+    this.writeVideoGalleryLocalFallback(localItems);
+
+    const cached = this.readVideoGalleryCache();
+    if (cached) {
+      this.writeVideoGalleryCache(
+        cached.map((item) =>
+          item.videoId === safeId
+            ? {...item, title: nextTitle, updatedAt: now}
+            : item,
+        ),
+      );
+    }
+
+    const itemPath = `videoGallery/${safeId}`;
+    try {
+      await updateDoc(doc(db, 'videoGallery', safeId), {
+        title: nextTitle,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      if (!this.isPermissionDeniedError(error)) {
+        handleFirestoreError(error, OperationType.UPDATE, itemPath);
+      }
+    }
+  }
+
+  async deleteVideoGalleryItem(videoId: string): Promise<void> {
+    const safeId = videoId.trim();
+    if (!safeId) return;
+
+    const nextLocal = this.readVideoGalleryLocalFallback().filter(
+      (item) => item.videoId !== safeId,
+    );
+    this.writeVideoGalleryLocalFallback(nextLocal);
+
+    const cached = this.readVideoGalleryCache();
+    if (cached) {
+      this.writeVideoGalleryCache(
+        cached.filter((item) => item.videoId !== safeId),
+      );
+    }
+
+    const itemPath = `videoGallery/${safeId}`;
+    try {
+      await deleteDoc(doc(db, 'videoGallery', safeId));
+    } catch (error) {
+      if (!this.isPermissionDeniedError(error)) {
+        handleFirestoreError(error, OperationType.DELETE, itemPath);
+      }
+    }
+
+    await deleteVideoFromFirestore(safeId);
   }
 }
 

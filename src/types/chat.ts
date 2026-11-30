@@ -125,6 +125,18 @@ export interface WelcomeCallConfig {
   videoUrl?: string;
 }
 
+export interface VideoGalleryItem {
+  videoId: string;
+  title: string;
+  fileName: string;
+  mimeType: string;
+  durationSec: number;
+  sizeBytes: number;
+  thumbnailDataUrl?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export type PwaInstallPlatform =
   | 'android-chrome'
   | 'ios-safari'
@@ -238,6 +250,15 @@ export interface MessagingService {
     force?: boolean;
     authTokensByProject?: Record<string, string>;
   }): Promise<ServerCleanupReport>;
+  getVideoGallery(forceRefresh?: boolean): Promise<{
+    items: VideoGalleryItem[];
+    rulesWarning: string | null;
+  }>;
+  saveVideoGalleryItem(
+    item: Omit<VideoGalleryItem, 'createdAt' | 'updatedAt'>,
+  ): Promise<{item: VideoGalleryItem; rulesWarning: string | null}>;
+  renameVideoGalleryItem(videoId: string, title: string): Promise<void>;
+  deleteVideoGalleryItem(videoId: string): Promise<void>;
 }
 
 export interface ServerCleanupResult {

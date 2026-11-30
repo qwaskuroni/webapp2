@@ -399,6 +399,61 @@
         }
       },
       "required": ["index", "totalChunks", "mimeType", "data", "createdAt"]
+    },
+    "VideoGalleryItem": {
+      "title": "VideoGalleryItem",
+      "description": "Reusable admin video gallery entry referencing chunked video data in /videoFiles/{videoId}/chunks.",
+      "type": "object",
+      "properties": {
+        "videoId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "durationSec": {
+          "type": "number"
+        },
+        "sizeBytes": {
+          "type": "number"
+        },
+        "thumbnailDataUrl": {
+          "type": "string",
+          "maxLength": 200000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "videoId",
+        "title",
+        "fileName",
+        "mimeType",
+        "durationSec",
+        "sizeBytes",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -532,7 +587,13 @@
       "schema": {
         "$ref": "#/entities/VideoChunk"
       },
-      "description": "Chunked video data for the welcome video call."
+      "description": "Chunked video data for the welcome video call and reusable gallery."
+    },
+    "/videoGallery/{videoId}": {
+      "schema": {
+        "$ref": "#/entities/VideoGalleryItem"
+      },
+      "description": "Admin reusable video gallery catalog."
     },
     "/pwaInstalls/{installId}": {
       "schema": {

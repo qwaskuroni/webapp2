@@ -298,6 +298,51 @@ service cloud.firestore {
         data.createdAt == request.time;
     }
 
+    function isValidVideoGalleryItem(data) {
+      return data.keys().hasAll([
+          'videoId',
+          'title',
+          'fileName',
+          'mimeType',
+          'durationSec',
+          'sizeBytes',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'videoId',
+          'title',
+          'fileName',
+          'mimeType',
+          'durationSec',
+          'sizeBytes',
+          'thumbnailDataUrl',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.videoId is string &&
+        isValidId(data.videoId) &&
+        data.title is string &&
+        data.title.size() >= 1 &&
+        data.title.size() <= 120 &&
+        data.fileName is string &&
+        data.fileName.size() >= 1 &&
+        data.fileName.size() <= 200 &&
+        data.mimeType is string &&
+        data.mimeType.size() >= 1 &&
+        data.mimeType.size() <= 100 &&
+        data.durationSec is number &&
+        data.durationSec >= 0 &&
+        data.durationSec <= 3600 &&
+        data.sizeBytes is number &&
+        data.sizeBytes >= 0 &&
+        data.sizeBytes <= 104857600 &&
+        (!('thumbnailDataUrl' in data) || (data.thumbnailDataUrl is string && data.thumbnailDataUrl.size() <= 200000)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
     // Startup connection check document
     match /test/connection {
       allow get: if true;
@@ -608,6 +653,23 @@ service cloud.firestore {
         isValidId(chunkId) &&
         isValidVideoChunk(incoming());
       allow delete: if isAdmin() && isValidId(videoId) && isValidId(chunkId);
+    }
+
+    // Reusable admin video gallery metadata
+    match /videoGallery/{videoId} {
+      allow list: if isAdminIdentity();
+      allow get: if isAdmin() && isValidId(videoId);
+      allow create: if isAdmin() &&
+        isValidId(videoId) &&
+        isValidVideoGalleryItem(incoming()) &&
+        incoming().videoId == videoId &&
+        incoming().createdAt == request.time;
+      allow update: if isAdmin() &&
+        isValidId(videoId) &&
+        isValidVideoGalleryItem(incoming()) &&
+        incoming().videoId == existing().videoId &&
+        incoming().createdAt == existing().createdAt;
+      allow delete: if isAdmin() && isValidId(videoId);
     }
 
     // Unique device PWA install analytics (list strictly for admin)

@@ -20,6 +20,7 @@ import {
   Database,
   Download,
   FileAudio,
+  Film,
   ImagePlus,
   KeyRound,
   LayoutDashboard,
@@ -30,7 +31,9 @@ import {
   MessagesSquare,
   Mic,
   Palette,
+  Pencil,
   Phone,
+  Play,
   Plus,
   RefreshCw,
   Search,
@@ -67,13 +70,13 @@ import {
   type FirebaseConnectionsRegistry,
 } from '../services/firebaseConnections';
 import {
+  captureVideoThumbnail,
   compressAppIconPngForFirestore,
   compressLogoForFirestore,
   resolveFirestoreVideoUrl,
   uploadVideoToFirestore,
 } from '../services/firebaseMedia';
 import {
-  deleteMediaBlob,
   probeAudioDuration,
   probeVideoDuration,
   saveAudioBlob,
@@ -87,6 +90,7 @@ import type {
   PwaInstallRecord,
   SequenceKey,
   ServerCleanupReport,
+  VideoGalleryItem,
   WelcomeCallConfig,
   WelcomeConfig,
 } from '../types/chat';
@@ -105,6 +109,7 @@ type AdminSection =
   | 'inbox'
   | 'autoReplies'
   | 'welcomeCall'
+  | 'videoGallery'
   | 'postCode'
   | 'branding'
   | 'firebase';
@@ -137,6 +142,14 @@ function formatTimerClock(seconds: number): string {
   const mins = Math.floor(safe / 60);
   const secs = safe % 60;
   return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
+function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return 'Saved video';
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
 export const AdminPage: React.FC<AdminPageProps> = ({
@@ -322,6 +335,41 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const [callError, setCallError] = useState<string | null>(null);
   const videoInputRef = useRef<HTMLInputElement | null>(null);
 
+  // Reusable Video Gallery state
+  const [galleryVideos, setGalleryVideos] = useState<VideoGalleryItem[]>([]);
+  const [galleryLoadState, setGalleryLoadState] = useState<
+    'idle' | 'loading' | 'loaded' | 'error'
+  >('idle');
+  const [gallerySyncWarning, setGallerySyncWarning] = useState<string | null>(
+    null,
+  );
+  const [galleryError, setGalleryError] = useState<string | null>(null);
+  const [gallerySuccessMsg, setGallerySuccessMsg] = useState<string | null>(
+    null,
+  );
+  const [gallerySearch, setGallerySearch] = useState('');
+  const [isUploadingGalleryVideo, setIsUploadingGalleryVideo] = useState(false);
+  const [galleryUploadPercent, setGalleryUploadPercent] = useState<
+    number | null
+  >(null);
+  const [previewGalleryItem, setPreviewGalleryItem] = useState<{
+    item: VideoGalleryItem;
+    url: string | null;
+    loading: boolean;
+  } | null>(null);
+  const [editingGalleryId, setEditingGalleryId] = useState<string | null>(null);
+  const [editingGalleryTitle, setEditingGalleryTitle] = useState('');
+  const [confirmDeleteGalleryId, setConfirmDeleteGalleryId] = useState<
+    string | null
+  >(null);
+  const [deletingGalleryId, setDeletingGalleryId] = useState<string | null>(
+    null,
+  );
+  const [showInboxGalleryPicker, setShowInboxGalleryPicker] = useState(false);
+  const [showWelcomeGalleryPicker, setShowWelcomeGalleryPicker] =
+    useState(false);
+  const galleryVideoInputRef = useRef<HTMLInputElement | null>(null);
+
   const threadBottomRef = useRef<HTMLDivElement | null>(null);
 
   const effectiveAdminUser = authUser ?? fallbackAuthSession?.user ?? null;
@@ -498,6 +546,35 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       unsubInstalls();
     };
   }, [isAdmin, activeSection, reloadNonce]);
+
+  const loadVideoGallery = async (forceRefresh = false) => {
+    setGalleryLoadState((prev) => (prev === 'loaded' && !forceRefresh ? prev : 'loading'));
+    setGalleryError(null);
+    try {
+      const {items, rulesWarning} =
+        await getMessagingService().getVideoGallery(forceRefresh);
+      setGalleryVideos(items);
+      setGallerySyncWarning(rulesWarning);
+      setGalleryLoadState('loaded');
+    } catch (err) {
+      setGalleryLoadState('error');
+      setGalleryError(
+        err instanceof Error ? err.message : 'Failed to load video gallery.',
+      );
+    }
+  };
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    if (reloadNonce > 0) {
+      void loadVideoGallery(true);
+      return;
+    }
+    if (galleryLoadState === 'idle') {
+      void loadVideoGallery(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAdmin, reloadNonce]);
 
   // Subscribe to selected customer thread in real time
   useEffect(() => {
@@ -1280,49 +1357,89 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     }
   };
 
-  const handleWelcomeVideoSelected = async (files: FileList | null) => {
-    const file = files?.[0];
-    if (!file) return;
+  const uploadAndRegisterGalleryVideo = async (
+    file: File,
+    onProgress?: (pct: number) => void,
+    idPrefix = 'galvid',
+  ): Promise<{item: VideoGalleryItem; localUrl: string}> => {
     if (!file.type.startsWith('video/')) {
-      setCallError('Please select a valid video file (MP4, WebM, MOV).');
-      return;
+      throw new Error('Please select a valid video file (MP4, WebM, MOV).');
     }
     if (file.size > 95 * 1024 * 1024) {
-      setCallError('Video file is too large (max ~95 MB for Firebase).');
-      return;
+      throw new Error('Video file is too large (max ~95 MB for Firebase).');
     }
 
-    setCallError(null);
     const rawId =
       typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
         ? crypto.randomUUID()
         : `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    const videoId = `wcall_${rawId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
-
-    if (welcomeCallConfig.videoId) {
-      void deleteMediaBlob(welcomeCallConfig.videoId);
-    }
+    const videoId = `${idPrefix}_${rawId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
+    const mimeType = file.type || 'video/mp4';
 
     const localUrl = await saveMediaBlob(videoId, file);
-    const durationSec = await probeVideoDuration(localUrl);
+    const [durationSec, thumbnailDataUrl] = await Promise.all([
+      probeVideoDuration(localUrl),
+      captureVideoThumbnail(localUrl),
+    ]);
 
-    const nextConfig: WelcomeCallConfig = {
-      ...welcomeCallConfig,
-      videoId,
-      videoFileName: file.name,
-      videoMimeType: file.type || 'video/mp4',
-      videoDurationSec: durationSec,
-      videoUrl: localUrl,
-    };
+    await uploadVideoToFirestore(videoId, file, mimeType, onProgress);
 
-    setWelcomeCallConfig(nextConfig);
-    await persistWelcomeCallConfig(nextConfig);
+    const baseTitle =
+      file.name.replace(/\.[^.]+$/, '').trim().slice(0, 120) || 'Saved Video';
+    const {item, rulesWarning} =
+      await getMessagingService().saveVideoGalleryItem({
+        videoId,
+        title: baseTitle,
+        fileName: file.name,
+        mimeType,
+        durationSec,
+        sizeBytes: file.size,
+        thumbnailDataUrl: thumbnailDataUrl || undefined,
+      });
+
+    setGalleryVideos((prev) => [
+      item,
+      ...prev.filter((v) => v.videoId !== item.videoId),
+    ]);
+    setGalleryLoadState('loaded');
+    if (rulesWarning) {
+      setGallerySyncWarning(rulesWarning);
+    }
+    return {item, localUrl};
+  };
+
+  const handleWelcomeVideoSelected = async (files: FileList | null) => {
+    const file = files?.[0];
+    if (!file) return;
+    setCallError(null);
+    setIsSavingCall(true);
+    try {
+      const {item, localUrl} = await uploadAndRegisterGalleryVideo(
+        file,
+        undefined,
+        'wcall',
+      );
+      const nextConfig: WelcomeCallConfig = {
+        ...welcomeCallConfig,
+        videoId: item.videoId,
+        videoFileName: item.fileName,
+        videoMimeType: item.mimeType,
+        videoDurationSec: item.durationSec,
+        videoUrl: localUrl,
+      };
+      setWelcomeCallConfig(nextConfig);
+      await persistWelcomeCallConfig(nextConfig);
+    } catch (err) {
+      setCallError(
+        err instanceof Error
+          ? err.message
+          : 'Failed to upload welcome call video.',
+      );
+      setIsSavingCall(false);
+    }
   };
 
   const handleRemoveWelcomeVideo = async () => {
-    if (welcomeCallConfig.videoId) {
-      void deleteMediaBlob(welcomeCallConfig.videoId);
-    }
     const nextConfig: WelcomeCallConfig = {
       ...welcomeCallConfig,
       videoId: '',
@@ -1338,43 +1455,217 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const handleCustomVideoSelected = async (files: FileList | null) => {
     const file = files?.[0];
     if (!file) return;
-    if (!file.type.startsWith('video/')) {
-      setCustomCallError('Please select a valid video file (MP4, WebM, MOV).');
-      return;
-    }
-    if (file.size > 95 * 1024 * 1024) {
-      setCustomCallError('Video file is too large (max ~95 MB for Firebase).');
-      return;
-    }
-
     setCustomCallError(null);
     setCustomCallSavedMsg(null);
     setIsUploadingCustomVideo(true);
     setCustomUploadPercent(0);
-
-    const rawId =
-      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-        ? crypto.randomUUID()
-        : `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    const videoId = `ccall_${rawId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
-    const mimeType = file.type || 'video/mp4';
-
     try {
-      const localUrl = await saveMediaBlob(videoId, file);
-      setCustomVideoId(videoId);
-      setCustomVideoFileName(file.name);
-      setCustomVideoMimeType(mimeType);
+      const {item, localUrl} = await uploadAndRegisterGalleryVideo(
+        file,
+        (pct) => {
+          setCustomUploadPercent(pct);
+        },
+        'ccall',
+      );
+      setCustomVideoId(item.videoId);
+      setCustomVideoFileName(item.fileName);
+      setCustomVideoMimeType(item.mimeType);
       setCustomVideoUrl(localUrl);
-
-      await uploadVideoToFirestore(videoId, file, mimeType, (pct) => {
-        setCustomUploadPercent(pct);
-      });
+      setCustomCallSavedMsg(`Uploaded & saved "${item.title}" to Gallery`);
+      window.setTimeout(() => setCustomCallSavedMsg(null), 2500);
     } catch (err) {
       setCustomCallError(
         err instanceof Error ? err.message : 'Failed to upload custom video.',
       );
     } finally {
       setIsUploadingCustomVideo(false);
+    }
+  };
+
+  const handleGalleryVideoUpload = async (files: FileList | null) => {
+    const file = files?.[0];
+    if (!file) return;
+    setGalleryError(null);
+    setGallerySuccessMsg(null);
+    setIsUploadingGalleryVideo(true);
+    setGalleryUploadPercent(0);
+    try {
+      const {item} = await uploadAndRegisterGalleryVideo(
+        file,
+        (pct) => {
+          setGalleryUploadPercent(pct);
+        },
+        'galvid',
+      );
+      setGallerySuccessMsg(`"${item.title}" uploaded & saved to Video Gallery.`);
+      window.setTimeout(() => setGallerySuccessMsg(null), 3000);
+    } catch (err) {
+      setGalleryError(
+        err instanceof Error ? err.message : 'Failed to upload gallery video.',
+      );
+    } finally {
+      setIsUploadingGalleryVideo(false);
+      setGalleryUploadPercent(null);
+    }
+  };
+
+  const handleSelectGalleryVideoForCustomer = (item: VideoGalleryItem) => {
+    setCustomVideoId(item.videoId);
+    setCustomVideoFileName(item.fileName);
+    setCustomVideoMimeType(item.mimeType);
+    setCustomVideoUrl('');
+    setShowInboxGalleryPicker(false);
+    setCustomCallError(null);
+    setCustomCallSavedMsg(`Selected "${item.title}" from Gallery`);
+    window.setTimeout(() => setCustomCallSavedMsg(null), 2500);
+    void resolveFirestoreVideoUrl(item.videoId, item.mimeType)
+      .then((url) => {
+        if (url) {
+          setCustomVideoUrl(url);
+        }
+      })
+      .catch(() => {});
+  };
+
+  const handleSelectGalleryVideoForWelcome = async (item: VideoGalleryItem) => {
+    setCallError(null);
+    setShowWelcomeGalleryPicker(false);
+    const resolvedUrl = await resolveFirestoreVideoUrl(
+      item.videoId,
+      item.mimeType,
+    ).catch(() => null);
+    const nextConfig: WelcomeCallConfig = {
+      ...welcomeCallConfig,
+      videoId: item.videoId,
+      videoFileName: item.fileName,
+      videoMimeType: item.mimeType,
+      videoDurationSec: item.durationSec,
+      videoUrl: resolvedUrl ?? undefined,
+    };
+    setWelcomeCallConfig(nextConfig);
+    await persistWelcomeCallConfig(nextConfig);
+  };
+
+  const handleAssignGalleryVideoToInbox = (item: VideoGalleryItem) => {
+    setCustomVideoId(item.videoId);
+    setCustomVideoFileName(item.fileName);
+    setCustomVideoMimeType(item.mimeType);
+    setCustomVideoUrl('');
+    setShowCustomCallPanel(true);
+    setShowInboxGalleryPicker(false);
+    setCustomCallError(null);
+    setCustomCallSavedMsg(`Ready to assign "${item.title}"`);
+    setActiveSection('inbox');
+    if (selectedSessionId) {
+      setMobileThreadOpen(true);
+    }
+    void resolveFirestoreVideoUrl(item.videoId, item.mimeType)
+      .then((url) => {
+        if (url) {
+          setCustomVideoUrl(url);
+        }
+      })
+      .catch(() => {});
+  };
+
+  const handlePreviewGalleryVideo = async (item: VideoGalleryItem) => {
+    setPreviewGalleryItem({item, url: null, loading: true});
+    try {
+      const url = await resolveFirestoreVideoUrl(item.videoId, item.mimeType);
+      setPreviewGalleryItem({item, url, loading: false});
+    } catch {
+      setPreviewGalleryItem({item, url: null, loading: false});
+    }
+  };
+
+  const handleSaveGalleryRename = async (videoId: string) => {
+    const nextTitle = editingGalleryTitle.trim();
+    if (!nextTitle) {
+      setEditingGalleryId(null);
+      return;
+    }
+    try {
+      await getMessagingService().renameVideoGalleryItem(videoId, nextTitle);
+      setGalleryVideos((prev) =>
+        prev.map((v) =>
+          v.videoId === videoId ? {...v, title: nextTitle} : v,
+        ),
+      );
+      setEditingGalleryId(null);
+    } catch (err) {
+      setGalleryError(
+        err instanceof Error ? err.message : 'Failed to rename video.',
+      );
+    }
+  };
+
+  const handleDeleteGalleryVideo = async (videoId: string) => {
+    if (confirmDeleteGalleryId !== videoId) {
+      setConfirmDeleteGalleryId(videoId);
+      return;
+    }
+    setDeletingGalleryId(videoId);
+    setGalleryError(null);
+    try {
+      await getMessagingService().deleteVideoGalleryItem(videoId);
+      setGalleryVideos((prev) => prev.filter((v) => v.videoId !== videoId));
+      setConfirmDeleteGalleryId(null);
+      if (previewGalleryItem?.item.videoId === videoId) {
+        setPreviewGalleryItem(null);
+      }
+      if (welcomeCallConfig.videoId === videoId) {
+        const nextConfig: WelcomeCallConfig = {
+          ...welcomeCallConfig,
+          videoId: '',
+          videoFileName: '',
+          videoMimeType: 'video/mp4',
+          videoDurationSec: 0,
+          videoUrl: undefined,
+        };
+        setWelcomeCallConfig(nextConfig);
+        await persistWelcomeCallConfig(nextConfig);
+      }
+      setGallerySuccessMsg('Video removed from Gallery & Firebase.');
+      window.setTimeout(() => setGallerySuccessMsg(null), 2500);
+    } catch (err) {
+      setGalleryError(
+        err instanceof Error ? err.message : 'Failed to delete gallery video.',
+      );
+    } finally {
+      setDeletingGalleryId(null);
+    }
+  };
+
+  const handleSaveCurrentWelcomeToGallery = async () => {
+    if (!welcomeCallConfig.videoId) return;
+    setCallError(null);
+    try {
+      const thumb = welcomeCallConfig.videoUrl
+        ? await captureVideoThumbnail(welcomeCallConfig.videoUrl)
+        : '';
+      const {item, rulesWarning} =
+        await getMessagingService().saveVideoGalleryItem({
+          videoId: welcomeCallConfig.videoId,
+          title:
+            welcomeCallConfig.videoFileName.replace(/\.[^.]+$/, '').trim() ||
+            'Welcome Video',
+          fileName: welcomeCallConfig.videoFileName || 'welcome.mp4',
+          mimeType: welcomeCallConfig.videoMimeType || 'video/mp4',
+          durationSec: welcomeCallConfig.videoDurationSec || 0,
+          sizeBytes: 0,
+          thumbnailDataUrl: thumb || undefined,
+        });
+      setGalleryVideos((prev) => [
+        item,
+        ...prev.filter((v) => v.videoId !== item.videoId),
+      ]);
+      if (rulesWarning) setGallerySyncWarning(rulesWarning);
+      setCallSaved(true);
+      window.setTimeout(() => setCallSaved(false), 1800);
+    } catch (err) {
+      setCallError(
+        err instanceof Error ? err.message : 'Failed to save video to Gallery.',
+      );
     }
   };
 
@@ -1665,6 +1956,13 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       meta: welcomeCallConfig.videoId
         ? `${totalCallReplyItems} replies`
         : 'No video',
+    },
+    {
+      id: 'videoGallery',
+      label: 'Video Gallery',
+      description: 'Upload once & reuse for any call',
+      icon: Film,
+      meta: galleryVideos.length > 0 ? `${galleryVideos.length}` : undefined,
     },
     {
       id: 'postCode',
@@ -2629,33 +2927,150 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                                   )}
 
                                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
-                                    {/* Video selector */}
-                                    <div className="space-y-2">
-                                      <div className="flex items-center justify-between gap-2">
+                                    {/* Video selector: Choose from Gallery OR Upload New */}
+                                    <div className="space-y-2.5">
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
                                         <span className="text-xs font-medium text-[#9CA3AF]">
                                           Customer Call Video
                                         </span>
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            customVideoInputRef.current?.click()
-                                          }
-                                          disabled={
-                                            isUploadingCustomVideo ||
-                                            isSavingCustomCall
-                                          }
-                                          className="min-h-[34px] px-3 rounded-lg bg-[#0099FF] hover:bg-[#19A5FF] disabled:opacity-50 text-xs font-semibold text-white flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-                                        >
-                                          <Upload className="w-3.5 h-3.5" />
-                                          <span>
-                                            {isUploadingCustomVideo
-                                              ? `Uploading ${customUploadPercent ?? 0}%`
-                                              : customVideoId
-                                                ? 'Change Video'
-                                                : 'Upload Video'}
-                                          </span>
-                                        </button>
+                                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setShowInboxGalleryPicker(
+                                                (prev) => !prev,
+                                              )
+                                            }
+                                            disabled={
+                                              isUploadingCustomVideo ||
+                                              isSavingCustomCall
+                                            }
+                                            className={`min-h-[34px] px-2.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                                              showInboxGalleryPicker
+                                                ? 'bg-emerald-600 text-white'
+                                                : 'bg-white/[0.08] hover:bg-white/[0.14] text-[#F3F5F8]'
+                                            }`}
+                                          >
+                                            <Film className="w-3.5 h-3.5" />
+                                            <span className="tabular-nums">
+                                              Gallery ({galleryVideos.length})
+                                            </span>
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              customVideoInputRef.current?.click()
+                                            }
+                                            disabled={
+                                              isUploadingCustomVideo ||
+                                              isSavingCustomCall
+                                            }
+                                            className="min-h-[34px] px-3 rounded-lg bg-[#0099FF] hover:bg-[#19A5FF] disabled:opacity-50 text-xs font-semibold text-white flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                                          >
+                                            <Upload className="w-3.5 h-3.5" />
+                                            <span>
+                                              {isUploadingCustomVideo
+                                                ? `Uploading ${customUploadPercent ?? 0}%`
+                                                : 'Upload New'}
+                                            </span>
+                                          </button>
+                                        </div>
                                       </div>
+
+                                      {showInboxGalleryPicker && (
+                                        <div className="rounded-xl bg-[#0B0D11] border border-white/[0.09] p-2.5 space-y-2">
+                                          <div className="flex items-center justify-between gap-2">
+                                            <span className="text-[11px] font-medium text-[#9CA3AF]">
+                                              Select saved video (instant, no
+                                              re-upload)
+                                            </span>
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setShowInboxGalleryPicker(
+                                                  false,
+                                                );
+                                                selectSection('videoGallery');
+                                              }}
+                                              className="text-[11px] font-medium text-[#38BDF8] hover:underline whitespace-nowrap"
+                                            >
+                                              Open Full Gallery
+                                            </button>
+                                          </div>
+                                          {galleryVideos.length === 0 ? (
+                                            <p className="py-3 text-center text-xs text-[#6B7280]">
+                                              No gallery videos yet. Upload one
+                                              and it will stay saved here.
+                                            </p>
+                                          ) : (
+                                            <div className="max-h-48 overflow-y-auto chat-scroll divide-y divide-white/[0.06]">
+                                              {galleryVideos.map((gItem) => {
+                                                const isPicked =
+                                                  customVideoId ===
+                                                  gItem.videoId;
+                                                return (
+                                                  <button
+                                                    key={gItem.videoId}
+                                                    type="button"
+                                                    onClick={() =>
+                                                      handleSelectGalleryVideoForCustomer(
+                                                        gItem,
+                                                      )
+                                                    }
+                                                    className={`w-full py-2 px-2 flex items-center justify-between gap-2.5 text-left rounded-lg transition-colors ${
+                                                      isPicked
+                                                        ? 'bg-emerald-500/15'
+                                                        : 'hover:bg-white/[0.05]'
+                                                    }`}
+                                                  >
+                                                    <div className="flex items-center gap-2.5 min-w-0">
+                                                      <div className="w-12 h-8 rounded-md bg-[#181C25] overflow-hidden flex items-center justify-center shrink-0">
+                                                        {gItem.thumbnailDataUrl ? (
+                                                          <img
+                                                            src={
+                                                              gItem.thumbnailDataUrl
+                                                            }
+                                                            alt={gItem.title}
+                                                            referrerPolicy="no-referrer"
+                                                            className="w-full h-full object-cover"
+                                                          />
+                                                        ) : (
+                                                          <Video className="w-3.5 h-3.5 text-[#6B7280]" />
+                                                        )}
+                                                      </div>
+                                                      <div className="min-w-0">
+                                                        <p className="text-xs font-medium text-[#F3F5F8] truncate">
+                                                          {gItem.title}
+                                                        </p>
+                                                        <p className="text-[11px] text-[#9CA3AF] tabular-nums truncate">
+                                                          {formatTimerClock(
+                                                            gItem.durationSec,
+                                                          )}{' '}
+                                                          ·{' '}
+                                                          {formatFileSize(
+                                                            gItem.sizeBytes,
+                                                          )}
+                                                        </p>
+                                                      </div>
+                                                    </div>
+                                                    <span
+                                                      className={`text-[11px] font-semibold shrink-0 ${
+                                                        isPicked
+                                                          ? 'text-emerald-400'
+                                                          : 'text-[#38BDF8]'
+                                                      }`}
+                                                    >
+                                                      {isPicked
+                                                        ? 'Selected'
+                                                        : 'Use'}
+                                                    </span>
+                                                  </button>
+                                                );
+                                              })}
+                                            </div>
+                                          )}
+                                        </div>
+                                      )}
 
                                       {customVideoFileName ? (
                                         <p className="text-xs text-[#E5E7EB] truncate">
@@ -2663,7 +3078,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                                         </p>
                                       ) : (
                                         <p className="text-xs text-[#6B7280]">
-                                          No video assigned yet (up to 95 MB)
+                                          Pick a saved gallery video or upload a
+                                          new one (up to 95 MB)
                                         </p>
                                       )}
 
@@ -3073,7 +3489,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                     ) : welcomeCallConfig.videoId &&
                       welcomeCallConfig.videoUrl ? (
                       <div className="space-y-3">
-                        <div className="flex items-center justify-between gap-2">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                           <div className="min-w-0">
                             <p className="text-xs sm:text-sm font-medium text-[#F3F5F8] truncate">
                               {welcomeCallConfig.videoFileName ||
@@ -3085,14 +3501,41 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                             </p>
                           </div>
 
-                          <div className="flex items-center gap-2 shrink-0">
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            {!galleryVideos.some(
+                              (v) => v.videoId === welcomeCallConfig.videoId,
+                            ) && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleSaveCurrentWelcomeToGallery()
+                                }
+                                disabled={isSavingCall}
+                                className="min-h-[38px] px-3 rounded-xl bg-white/[0.07] hover:bg-white/[0.12] text-xs font-medium text-[#38BDF8] transition-colors whitespace-nowrap"
+                              >
+                                Save to Gallery
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setShowWelcomeGalleryPicker((prev) => !prev)
+                              }
+                              disabled={isSavingCall}
+                              className="min-h-[38px] px-3 rounded-xl bg-white/[0.07] hover:bg-white/[0.12] text-xs font-medium text-[#F3F5F8] flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                            >
+                              <Film className="w-3.5 h-3.5 text-emerald-400" />
+                              <span className="tabular-nums">
+                                Gallery ({galleryVideos.length})
+                              </span>
+                            </button>
                             <button
                               type="button"
                               onClick={() => videoInputRef.current?.click()}
                               disabled={isSavingCall}
                               className="min-h-[38px] px-3 rounded-xl bg-white/[0.07] hover:bg-white/[0.12] text-xs font-medium text-[#F3F5F8] transition-colors whitespace-nowrap"
                             >
-                              Change
+                              Upload New
                             </button>
                             <button
                               type="button"
@@ -3119,21 +3562,106 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                         <p className="text-xs sm:text-sm text-[#9CA3AF]">
                           {welcomeCallConfig.videoId
                             ? 'Loading saved welcome video from Firebase...'
-                            : 'Upload a welcome video file to play automatically when a customer makes their 1st video call.'}
+                            : 'Upload a welcome video file or pick one from your Gallery to play automatically on a customer’s 1st video call.'}
                         </p>
-                        <button
-                          type="button"
-                          onClick={() => videoInputRef.current?.click()}
-                          disabled={isSavingCall}
-                          className="min-h-[44px] px-4 mx-auto rounded-xl bg-[#0099FF] hover:bg-[#19A5FF] disabled:opacity-50 text-xs sm:text-sm font-semibold text-white inline-flex items-center gap-2 transition-colors whitespace-nowrap"
-                        >
-                          <Upload className="w-4 h-4" />
-                          <span>
-                            {isSavingCall
-                              ? 'Uploading to Firebase...'
-                              : 'Upload Welcome Video'}
+                        <div className="flex flex-wrap items-center justify-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => videoInputRef.current?.click()}
+                            disabled={isSavingCall}
+                            className="min-h-[44px] px-4 rounded-xl bg-[#0099FF] hover:bg-[#19A5FF] disabled:opacity-50 text-xs sm:text-sm font-semibold text-white inline-flex items-center gap-2 transition-colors whitespace-nowrap"
+                          >
+                            <Upload className="w-4 h-4" />
+                            <span>
+                              {isSavingCall
+                                ? 'Uploading to Firebase...'
+                                : 'Upload Welcome Video'}
+                            </span>
+                          </button>
+                          {galleryVideos.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setShowWelcomeGalleryPicker((prev) => !prev)
+                              }
+                              disabled={isSavingCall}
+                              className="min-h-[44px] px-4 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] text-xs sm:text-sm font-medium text-[#F3F5F8] inline-flex items-center gap-2 transition-colors whitespace-nowrap"
+                            >
+                              <Film className="w-4 h-4 text-emerald-400" />
+                              <span className="tabular-nums">
+                                Choose from Gallery ({galleryVideos.length})
+                              </span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {showWelcomeGalleryPicker && (
+                      <div className="rounded-xl bg-[#0E1117] border border-white/[0.08] p-3 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-medium text-[#F3F5F8]">
+                            Pick a Video from Gallery
                           </span>
-                        </button>
+                          <button
+                            type="button"
+                            onClick={() => setShowWelcomeGalleryPicker(false)}
+                            className="text-xs text-[#9CA3AF] hover:text-white"
+                          >
+                            Close
+                          </button>
+                        </div>
+                        {galleryVideos.length === 0 ? (
+                          <p className="py-3 text-center text-xs text-[#6B7280]">
+                            No videos saved in Gallery yet.
+                          </p>
+                        ) : (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-60 overflow-y-auto chat-scroll">
+                            {galleryVideos.map((gItem) => {
+                              const isCurrent =
+                                welcomeCallConfig.videoId === gItem.videoId;
+                              return (
+                                <button
+                                  key={gItem.videoId}
+                                  type="button"
+                                  disabled={isSavingCall}
+                                  onClick={() =>
+                                    void handleSelectGalleryVideoForWelcome(
+                                      gItem,
+                                    )
+                                  }
+                                  className={`p-2 rounded-xl border text-left flex items-center gap-2.5 transition-colors ${
+                                    isCurrent
+                                      ? 'bg-emerald-500/12 border-emerald-500/40'
+                                      : 'bg-[#12151C] border-white/[0.07] hover:border-white/[0.18]'
+                                  }`}
+                                >
+                                  <div className="w-14 h-10 rounded-lg bg-[#181C25] overflow-hidden flex items-center justify-center shrink-0">
+                                    {gItem.thumbnailDataUrl ? (
+                                      <img
+                                        src={gItem.thumbnailDataUrl}
+                                        alt={gItem.title}
+                                        referrerPolicy="no-referrer"
+                                        className="w-full h-full object-cover"
+                                      />
+                                    ) : (
+                                      <Video className="w-4 h-4 text-[#6B7280]" />
+                                    )}
+                                  </div>
+                                  <div className="min-w-0 flex-1">
+                                    <p className="text-xs font-medium text-[#F3F5F8] truncate">
+                                      {gItem.title}
+                                    </p>
+                                    <p className="text-[11px] text-[#9CA3AF] tabular-nums truncate">
+                                      {formatTimerClock(gItem.durationSec)} ·{' '}
+                                      {formatFileSize(gItem.sizeBytes)}
+                                    </p>
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
                     )}
 
@@ -3256,6 +3784,381 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                         return saved;
                       }}
                     />
+                  </div>
+                </section>
+              )}
+
+              {/* SECTION 4B: REUSABLE ADMIN VIDEO GALLERY */}
+              {activeSection === 'videoGallery' && (
+                <section className="rounded-2xl bg-[#12151C] border border-white/[0.08] overflow-hidden">
+                  <input
+                    ref={galleryVideoInputRef}
+                    type="file"
+                    accept="video/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      void handleGalleryVideoUpload(e.target.files);
+                      e.target.value = '';
+                    }}
+                  />
+
+                  <div className="px-4 py-3.5 border-b border-white/[0.08] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <Film className="w-4 h-4 text-[#0099FF] shrink-0" />
+                        <h2 className="text-sm font-semibold text-[#F3F5F8]">
+                          Admin Video Gallery
+                        </h2>
+                      </div>
+                      <p className="mt-0.5 text-xs text-[#9CA3AF]">
+                        Upload once and keep videos stored permanently—assign any
+                        saved video to a customer call without re-uploading.
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={
+                          galleryLoadState === 'loading' ||
+                          isUploadingGalleryVideo
+                        }
+                        onClick={() => void loadVideoGallery(true)}
+                        className="min-h-[40px] px-3 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] disabled:opacity-50 text-xs font-medium text-[#E5E7EB] flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${
+                            galleryLoadState === 'loading' ? 'animate-spin' : ''
+                          }`}
+                        />
+                        <span>Refresh</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={isUploadingGalleryVideo}
+                        onClick={() => galleryVideoInputRef.current?.click()}
+                        className="min-h-[40px] px-4 rounded-xl bg-[#0099FF] hover:bg-[#19A5FF] disabled:opacity-50 text-xs sm:text-sm font-semibold text-white flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                      >
+                        <Upload className="w-4 h-4" />
+                        <span>
+                          {isUploadingGalleryVideo
+                            ? `Uploading ${galleryUploadPercent ?? 0}%`
+                            : 'Upload Video'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="p-4 space-y-4">
+                    {gallerySyncWarning && (
+                      <div className="rounded-xl bg-amber-500/12 border border-amber-500/25 px-3 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-amber-200">
+                        <span>{gallerySyncWarning}</span>
+                        <button
+                          type="button"
+                          onClick={() => selectSection('firebase')}
+                          className="text-xs font-semibold text-amber-300 underline whitespace-nowrap self-start sm:self-auto"
+                        >
+                          Open Firebase Connections
+                        </button>
+                      </div>
+                    )}
+
+                    {galleryError && (
+                      <div className="rounded-xl bg-rose-500/12 border border-rose-500/25 px-3 py-2 text-xs text-rose-200">
+                        {galleryError}
+                      </div>
+                    )}
+
+                    {gallerySuccessMsg && (
+                      <div className="rounded-xl bg-emerald-500/12 border border-emerald-500/25 px-3 py-2 text-xs text-emerald-200">
+                        {gallerySuccessMsg}
+                      </div>
+                    )}
+
+                    {previewGalleryItem && (
+                      <div className="rounded-xl bg-[#0B0D11] border border-white/[0.1] p-3 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="text-xs sm:text-sm font-semibold text-[#F3F5F8] truncate">
+                              {previewGalleryItem.item.title}
+                            </p>
+                            <p className="text-[11px] text-[#9CA3AF] tabular-nums">
+                              {formatTimerClock(
+                                previewGalleryItem.item.durationSec,
+                              )}{' '}
+                              ·{' '}
+                              {formatFileSize(previewGalleryItem.item.sizeBytes)}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setPreviewGalleryItem(null)}
+                            aria-label="Close video preview"
+                            className="min-h-[34px] min-w-[34px] rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-[#D1D5DB] flex items-center justify-center shrink-0"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        </div>
+
+                        {previewGalleryItem.loading ? (
+                          <div className="h-48 rounded-lg bg-[#12151C] flex items-center justify-center text-xs text-[#9CA3AF]">
+                            Loading video stream from Firebase...
+                          </div>
+                        ) : previewGalleryItem.url ? (
+                          <video
+                            src={previewGalleryItem.url}
+                            controls
+                            autoPlay
+                            playsInline
+                            className="w-full max-h-72 rounded-lg bg-black object-contain"
+                          />
+                        ) : (
+                          <div className="h-36 rounded-lg bg-[#12151C] flex items-center justify-center text-xs text-rose-300">
+                            Video data could not be loaded. Try uploading again.
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {galleryVideos.length > 0 && (
+                      <div className="relative sm:max-w-sm">
+                        <Search className="w-4 h-4 text-[#6B7280] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="text"
+                          value={gallerySearch}
+                          onChange={(e) => setGallerySearch(e.target.value)}
+                          placeholder="Search saved videos..."
+                          aria-label="Search saved videos"
+                          className="w-full min-h-[40px] rounded-xl bg-[#0E1117] border border-white/[0.08] pl-9 pr-3 text-xs sm:text-sm text-[#F3F5F8] placeholder:text-[#6B7280] focus:outline-none focus:border-[#0099FF]/60"
+                        />
+                      </div>
+                    )}
+
+                    {galleryLoadState === 'loading' &&
+                    galleryVideos.length === 0 ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                        {[1, 2, 3].map((idx) => (
+                          <div
+                            key={idx}
+                            className="rounded-xl bg-[#0E1117] border border-white/[0.07] p-3 space-y-2.5 animate-pulse"
+                          >
+                            <div className="aspect-video rounded-lg bg-white/[0.05]" />
+                            <div className="h-4 w-2/3 rounded bg-white/[0.06]" />
+                            <div className="h-3 w-1/2 rounded bg-white/[0.04]" />
+                          </div>
+                        ))}
+                      </div>
+                    ) : galleryVideos.length === 0 ? (
+                      <div className="rounded-xl bg-[#0E1117] border border-dashed border-white/[0.14] px-4 py-10 text-center space-y-3">
+                        <div className="w-11 h-11 mx-auto rounded-xl bg-white/[0.05] border border-white/[0.08] flex items-center justify-center text-[#0099FF]">
+                          <Film className="w-5 h-5" />
+                        </div>
+                        <div className="max-w-sm mx-auto space-y-1">
+                          <p className="text-sm font-medium text-[#F3F5F8]">
+                            No videos in Gallery yet
+                          </p>
+                          <p className="text-xs text-[#9CA3AF]">
+                            Upload your call videos once here. You can select
+                            any saved video for any customer or Welcome Call in
+                            one tap.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={isUploadingGalleryVideo}
+                          onClick={() => galleryVideoInputRef.current?.click()}
+                          className="min-h-[42px] px-4 rounded-xl bg-[#0099FF] hover:bg-[#19A5FF] text-xs sm:text-sm font-semibold text-white inline-flex items-center gap-2 transition-colors whitespace-nowrap"
+                        >
+                          <Upload className="w-4 h-4" />
+                          <span>Upload First Video</span>
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+                        {galleryVideos
+                          .filter((item) => {
+                            const q = gallerySearch.trim().toLowerCase();
+                            if (!q) return true;
+                            return (
+                              item.title.toLowerCase().includes(q) ||
+                              item.fileName.toLowerCase().includes(q)
+                            );
+                          })
+                          .map((item) => {
+                            const isWelcomeActive =
+                              welcomeCallConfig.videoId === item.videoId;
+                            const isInboxSelected =
+                              customVideoId === item.videoId;
+                            const isEditing = editingGalleryId === item.videoId;
+                            const isConfirmDelete =
+                              confirmDeleteGalleryId === item.videoId;
+                            const isDeleting =
+                              deletingGalleryId === item.videoId;
+
+                            return (
+                              <div
+                                key={item.videoId}
+                                className="rounded-xl bg-[#0E1117] border border-white/[0.08] overflow-hidden flex flex-col"
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handlePreviewGalleryVideo(item)
+                                  }
+                                  aria-label={`Preview ${item.title}`}
+                                  className="relative aspect-video w-full bg-[#151923] overflow-hidden group text-left"
+                                >
+                                  {item.thumbnailDataUrl ? (
+                                    <img
+                                      src={item.thumbnailDataUrl}
+                                      alt={item.title}
+                                      referrerPolicy="no-referrer"
+                                      className="w-full h-full object-cover"
+                                    />
+                                  ) : (
+                                    <div className="w-full h-full flex items-center justify-center text-[#6B7280]">
+                                      <Video className="w-8 h-8" />
+                                    </div>
+                                  )}
+                                  <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/20 to-transparent flex items-center justify-center">
+                                    <span className="w-10 h-10 rounded-full bg-black/65 border border-white/20 flex items-center justify-center text-white group-hover:scale-105 transition-transform">
+                                      <Play className="w-4 h-4 ml-0.5" />
+                                    </span>
+                                  </div>
+                                  <span className="absolute bottom-2 right-2 text-[11px] font-medium text-white/95 tabular-nums">
+                                    {formatTimerClock(item.durationSec)}
+                                  </span>
+                                </button>
+
+                                <div className="p-3 flex-1 flex flex-col justify-between gap-3">
+                                  <div className="space-y-1">
+                                    {isEditing ? (
+                                      <div className="flex items-center gap-1.5">
+                                        <input
+                                          type="text"
+                                          maxLength={120}
+                                          value={editingGalleryTitle}
+                                          onChange={(e) =>
+                                            setEditingGalleryTitle(
+                                              e.target.value,
+                                            )
+                                          }
+                                          onKeyDown={(e) => {
+                                            if (e.key === 'Enter') {
+                                              e.preventDefault();
+                                              void handleSaveGalleryRename(
+                                                item.videoId,
+                                              );
+                                            } else if (e.key === 'Escape') {
+                                              setEditingGalleryId(null);
+                                            }
+                                          }}
+                                          aria-label="Edit video title"
+                                          className="flex-1 min-w-0 min-h-[34px] rounded-lg bg-[#181C25] border border-white/[0.15] px-2.5 text-xs text-[#F3F5F8] focus:outline-none focus:border-[#0099FF]"
+                                        />
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            void handleSaveGalleryRename(
+                                              item.videoId,
+                                            )
+                                          }
+                                          className="min-h-[34px] px-2.5 rounded-lg bg-emerald-600 text-xs font-medium text-white shrink-0"
+                                        >
+                                          Save
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <div className="flex items-start justify-between gap-2">
+                                        <p className="text-xs sm:text-sm font-semibold text-[#F3F5F8] truncate">
+                                          {item.title}
+                                        </p>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setEditingGalleryId(item.videoId);
+                                            setEditingGalleryTitle(item.title);
+                                          }}
+                                          aria-label={`Rename ${item.title}`}
+                                          className="text-[#9CA3AF] hover:text-white p-1 shrink-0"
+                                        >
+                                          <Pencil className="w-3.5 h-3.5" />
+                                        </button>
+                                      </div>
+                                    )}
+
+                                    <p className="text-[11px] text-[#9CA3AF] tabular-nums truncate">
+                                      {formatFileSize(item.sizeBytes)}
+                                      {isWelcomeActive
+                                        ? ' · Active Welcome Call'
+                                        : ''}
+                                      {isInboxSelected
+                                        ? ' · Selected for Inbox'
+                                        : ''}
+                                    </p>
+                                  </div>
+
+                                  <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-white/[0.06]">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleAssignGalleryVideoToInbox(item)
+                                      }
+                                      className="flex-1 min-h-[36px] px-2.5 rounded-lg bg-[#0099FF] hover:bg-[#19A5FF] text-[11px] font-semibold text-white whitespace-nowrap transition-colors"
+                                    >
+                                      Set for Customer
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isSavingCall || isWelcomeActive}
+                                      onClick={() =>
+                                        void handleSelectGalleryVideoForWelcome(
+                                          item,
+                                        )
+                                      }
+                                      className={`min-h-[36px] px-2.5 rounded-lg text-[11px] font-medium whitespace-nowrap transition-colors ${
+                                        isWelcomeActive
+                                          ? 'bg-emerald-500/15 text-emerald-300 cursor-default'
+                                          : 'bg-white/[0.07] hover:bg-white/[0.13] text-[#E5E7EB]'
+                                      }`}
+                                    >
+                                      {isWelcomeActive
+                                        ? 'Welcome Active'
+                                        : 'Set Welcome'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isDeleting}
+                                      onClick={() =>
+                                        void handleDeleteGalleryVideo(
+                                          item.videoId,
+                                        )
+                                      }
+                                      onBlur={() =>
+                                        setConfirmDeleteGalleryId((prev) =>
+                                          prev === item.videoId ? null : prev,
+                                        )
+                                      }
+                                      aria-label={`Delete ${item.title}`}
+                                      className={`min-h-[36px] px-2.5 rounded-lg text-[11px] font-medium flex items-center justify-center gap-1 whitespace-nowrap transition-colors ${
+                                        isConfirmDelete
+                                          ? 'bg-rose-600 text-white'
+                                          : 'bg-white/[0.05] hover:bg-rose-500/20 text-[#9CA3AF] hover:text-rose-300'
+                                      }`}
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                      {isConfirmDelete && (
+                                        <span>Confirm</span>
+                                      )}
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          })}
+                      </div>
+                    )}
                   </div>
                 </section>
               )}
