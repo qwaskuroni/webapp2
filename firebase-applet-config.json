@@ -1,12 +1,12 @@
 {
-  "projectId": "wrbapp-d935d",
-  "appId": "1:764306020253:web:cf28ac433c35d822500174",
-  "apiKey": "AIzaSyA-K4PApysOTuTlASdQiT6YbbCu1xQHvmM",
-  "authDomain": "wrbapp-d935d.firebaseapp.com",
+  "projectId": "web-1e559",
+  "appId": "1:357762951872:web:67d7cbe5f0606fd848db25",
+  "apiKey": "AIzaSyAZKKXfXvvhdjyWJgun8HMbTCUOREHGhNU",
+  "authDomain": "web-1e559.firebaseapp.com",
   "firestoreDatabaseId": "(default)",
-  "storageBucket": "wrbapp-d935d.firebasestorage.app",
-  "messagingSenderId": "764306020253",
-  "measurementId": "G-TEQX03DNY6",
+  "storageBucket": "web-1e559.firebasestorage.app",
+  "messagingSenderId": "357762951872",
+  "measurementId": "G-S5SPRKJJHN",
   "oAuthClientId": "",
   "recaptchaSiteKey": ""
 }

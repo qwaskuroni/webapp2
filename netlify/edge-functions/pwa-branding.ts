@@ -1,4 +1,4 @@
-const FIREBASE_PROJECT_ID = 'wrbapp-d935d';
+const FIREBASE_PROJECT_ID = 'web-1e559';
 const FIRESTORE_DATABASE_ID = '(default)';
 
 const BRANDING_REST_URL = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/settings/branding`;

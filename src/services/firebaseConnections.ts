@@ -55,7 +55,7 @@ export interface ConnectionTestResult {
 
 const REGISTRY_CACHE_KEY = 'chat_firebase_connections_registry_v1';
 const BASELINE_CONFIG_KEY = 'chat_firebase_build_baseline_v1';
-const ADMIN_EMAIL = 'gameghor45@gmail.com';
+export const ADMIN_EMAIL = 'waskuroni59@gmail.com';
 
 let inMemoryActiveConfig: FirebaseConnectionProfile | null = null;
 
@@ -95,33 +95,10 @@ function buildDefaultConnections(): FirebaseConnectionsRegistry {
     updatedAt: now,
   };
 
-  const list: FirebaseConnectionProfile[] = [primary];
-
-  if (defaultAppletConfig.projectId !== 'gen-lang-client-0471985658') {
-    list.push({
-      id: 'conn_gen_lang_client_0471985658',
-      label: 'Previous Firebase (gen-lang-client-0471985658)',
-      projectId: 'gen-lang-client-0471985658',
-      appId: '1:594511054044:web:665158470902ce915da019',
-      apiKey: 'AIzaSyCCyW2JRIAG8-Y0bAdjkjSzIJ1NcGYZxhg',
-      authDomain: 'gen-lang-client-0471985658.firebaseapp.com',
-      firestoreDatabaseId:
-        'ai-studio-messages-f766f098-da33-4fd8-908e-89beb1bdd879',
-      storageBucket: 'gen-lang-client-0471985658.firebasestorage.app',
-      messagingSenderId: '594511054044',
-      measurementId: '',
-      oAuthClientId:
-        '594511054044-knk7f13lrc4jbc49tr93cp0vsm0l3nke.apps.googleusercontent.com',
-      recaptchaSiteKey: '',
-      createdAt: now,
-      updatedAt: now,
-    });
-  }
-
   return {
     activeId: primary.id,
     activeConfig: primary,
-    connections: list,
+    connections: [primary],
     updatedAt: now,
   };
 }
@@ -133,6 +110,22 @@ export function loadCachedRegistry(): FirebaseConnectionsRegistry {
       const recordedBaseline = window.localStorage.getItem(BASELINE_CONFIG_KEY);
       if (recordedBaseline && recordedBaseline !== currentBaseline) {
         window.localStorage.removeItem(REGISTRY_CACHE_KEY);
+        window.localStorage.removeItem('chat_brand_profile_v1');
+        window.localStorage.removeItem('chat_welcome_call_config_v1');
+        const staleKeys: string[] = [];
+        for (let i = 0; i < window.localStorage.length; i++) {
+          const k = window.localStorage.key(i);
+          if (
+            k &&
+            (k.startsWith('chat_seq_cfg_v1_') ||
+              k.startsWith('chat_fb_conn_tested_v1_') ||
+              k.startsWith('chat_video_gallery_v1_') ||
+              k.startsWith('chat_video_gallery_local_v1_'))
+          ) {
+            staleKeys.push(k);
+          }
+        }
+        staleKeys.forEach((k) => window.localStorage.removeItem(k));
       }
       window.localStorage.setItem(BASELINE_CONFIG_KEY, currentBaseline);
 

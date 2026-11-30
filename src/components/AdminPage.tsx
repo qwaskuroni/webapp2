@@ -2152,6 +2152,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
               <p className="mt-2 text-[11px] text-[#6B7280] font-mono">
                 Active Project: {activeFirebaseConfig.projectId}
               </p>
+              <p className="mt-0.5 text-[11px] text-[#6B7280]">
+                Authorized Admin: {ADMIN_EMAIL}
+              </p>
             </div>
 
             {authUser && !isAdmin && (
@@ -2352,7 +2355,24 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                         )}
                       </div>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {(firebaseLoadError.includes(
+                        'Missing or insufficient permissions',
+                      ) ||
+                        firebaseLoadError.includes('permission-denied')) && (
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyFirestoreRules()}
+                          className="min-h-[38px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white flex items-center gap-1.5 shrink-0 transition-colors whitespace-nowrap"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>
+                            {copiedHelperKey === 'rules'
+                              ? 'Rules Copied!'
+                              : 'Copy firestore.rules'}
+                          </span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => selectSection('firebase')}

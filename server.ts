@@ -10,7 +10,7 @@ const __dirname = path.dirname(__filename);
 
 const PORT = 3000;
 const HOST = '0.0.0.0';
-const ADMIN_EMAIL = 'gameghor45@gmail.com';
+const ADMIN_EMAIL = 'waskuroni59@gmail.com';
 const DATA_DIR = path.join(__dirname, 'data');
 const CONNECTIONS_FILE = path.join(DATA_DIR, 'firebase-connections.json');
 const APPLET_CONFIG_FILE = path.join(__dirname, 'firebase-applet-config.json');
@@ -40,38 +40,21 @@ interface ConnectionsRegistry {
 }
 
 const DEFAULT_CONNECTIONS: ConnectionsRegistry = {
-  activeId: 'conn_wrbapp_d935d',
+  activeId: 'conn_web_1e559',
   updatedAt: Date.now(),
   connections: [
     {
-      id: 'conn_wrbapp_d935d',
-      label: 'Primary Firebase (wrbapp-d935d)',
-      projectId: 'wrbapp-d935d',
-      appId: '1:764306020253:web:cf28ac433c35d822500174',
-      apiKey: 'AIzaSyA-K4PApysOTuTlASdQiT6YbbCu1xQHvmM',
-      authDomain: 'wrbapp-d935d.firebaseapp.com',
+      id: 'conn_web_1e559',
+      label: 'Primary Firebase (web-1e559)',
+      projectId: 'web-1e559',
+      appId: '1:357762951872:web:67d7cbe5f0606fd848db25',
+      apiKey: 'AIzaSyAZKKXfXvvhdjyWJgun8HMbTCUOREHGhNU',
+      authDomain: 'web-1e559.firebaseapp.com',
       firestoreDatabaseId: '(default)',
-      storageBucket: 'wrbapp-d935d.firebasestorage.app',
-      messagingSenderId: '764306020253',
-      measurementId: 'G-TEQX03DNY6',
+      storageBucket: 'web-1e559.firebasestorage.app',
+      messagingSenderId: '357762951872',
+      measurementId: 'G-S5SPRKJJHN',
       oAuthClientId: '',
-      recaptchaSiteKey: '',
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    },
-    {
-      id: 'conn_gen_lang_client_0471985658',
-      label: 'Previous Firebase (gen-lang-client-0471985658)',
-      projectId: 'gen-lang-client-0471985658',
-      appId: '1:594511054044:web:665158470902ce915da019',
-      apiKey: 'AIzaSyCCyW2JRIAG8-Y0bAdjkjSzIJ1NcGYZxhg',
-      authDomain: 'gen-lang-client-0471985658.firebaseapp.com',
-      firestoreDatabaseId: 'ai-studio-messages-f766f098-da33-4fd8-908e-89beb1bdd879',
-      storageBucket: 'gen-lang-client-0471985658.firebasestorage.app',
-      messagingSenderId: '594511054044',
-      measurementId: '',
-      oAuthClientId:
-        '594511054044-knk7f13lrc4jbc49tr93cp0vsm0l3nke.apps.googleusercontent.com',
       recaptchaSiteKey: '',
       createdAt: Date.now(),
       updatedAt: Date.now(),

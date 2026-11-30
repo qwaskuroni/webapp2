@@ -16,6 +16,7 @@ import {
   type Firestore,
 } from 'firebase/firestore';
 import {
+  ADMIN_EMAIL,
   bootstrapFirebaseConfig,
   checkRemoteActiveConnectionChanged,
   clearCachedFirebaseConnectionConfig,
@@ -23,7 +24,7 @@ import {
   hasRemoteConnectionsApi,
 } from '../services/firebaseConnections';
 
-export const ADMIN_EMAIL = 'gameghor45@gmail.com';
+export {ADMIN_EMAIL};
 
 export const activeFirebaseConfig = getBootstrappedFirebaseConfig();
 
