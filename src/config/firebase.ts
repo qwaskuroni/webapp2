@@ -124,7 +124,7 @@ export async function getAdminIdToken(
   forceRefresh = false,
 ): Promise<string | null> {
   const user = auth.currentUser;
-  if (!isAdminUser(user) || !user) return null;
+  if (!user || user.emailVerified !== true) return null;
   try {
     return await user.getIdToken(forceRefresh);
   } catch {

@@ -12,11 +12,12 @@ const __dirname = path.dirname(__filename);
 
 const PORT = 3000;
 const HOST = '0.0.0.0';
-const ADMIN_EMAIL = 'waskuroni59@gmail.com';
-const FALLBACK_FIREBASE_WEB_API_KEY = 'AIzaSyAZKKXfXvvhdjyWJgun8HMbTCUOREHGhNU';
+const DEFAULT_ADMIN_EMAIL = 'waskuroni59@gmail.com';
+const FALLBACK_FIREBASE_WEB_API_KEY = 'AIzaSyAB-vZvq4myHSYHX_BFQOGqhmaradmQg4M';
 const APPLET_CONFIG_FILE = path.join(__dirname, 'firebase-applet-config.json');
 
 const STORE_DIR = path.join(__dirname, 'data', 'hosting-store');
+const ADMIN_AUTH_FILE = path.join(STORE_DIR, 'admin-auth.json');
 const MEDIA_DIR = path.join(STORE_DIR, 'media');
 const CONV_DIR = path.join(STORE_DIR, 'conversations');
 const SEQ_DIR = path.join(STORE_DIR, 'sequences');
@@ -133,6 +134,47 @@ function decodeJwtPayload(token: string): Record<string, unknown> | null {
   }
 }
 
+function isValidEmail(email: string): boolean {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) && email.length <= 160;
+}
+
+function normalizeAdminEmailList(rawList: unknown): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  if (Array.isArray(rawList)) {
+    for (const item of rawList) {
+      if (typeof item !== 'string') continue;
+      const clean = item.trim().toLowerCase();
+      if (!isValidEmail(clean) || seen.has(clean)) continue;
+      seen.add(clean);
+      out.push(clean);
+      if (out.length >= 5) break;
+    }
+  }
+  return out.length > 0 ? out : [DEFAULT_ADMIN_EMAIL.toLowerCase()];
+}
+
+async function getAuthorizedAdminEmails(): Promise<string[]> {
+  const saved = await readJsonFile<{adminEmails?: unknown}>(
+    ADMIN_AUTH_FILE,
+    {},
+  );
+  return normalizeAdminEmailList(saved?.adminEmails);
+}
+
+async function getAppletProjectId(): Promise<string> {
+  try {
+    const raw = await fs.readFile(APPLET_CONFIG_FILE, 'utf-8');
+    const parsed = JSON.parse(raw) as {projectId?: unknown};
+    if (typeof parsed.projectId === 'string' && parsed.projectId.trim()) {
+      return parsed.projectId.trim();
+    }
+  } catch {
+    // Fallback
+  }
+  return 'gen-lang-client-0798809632';
+}
+
 async function requireAdmin(req: Request, res: Response): Promise<boolean> {
   const token = extractAdminToken(req);
   if (!token) {
@@ -140,14 +182,16 @@ async function requireAdmin(req: Request, res: Response): Promise<boolean> {
     return false;
   }
 
+  const authorizedEmails = await getAuthorizedAdminEmails();
   const nowSec = Math.floor(Date.now() / 1000);
   const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
   const cached = verifiedTokenCache.get(tokenHash);
   if (
     cached &&
     cached.exp > nowSec &&
-    cached.email.toLowerCase() === ADMIN_EMAIL.toLowerCase()
+    authorizedEmails.includes(cached.email.toLowerCase())
   ) {
+    res.locals.adminEmail = cached.email.toLowerCase();
     return true;
   }
 
@@ -171,7 +215,7 @@ async function requireAdmin(req: Request, res: Response): Promise<boolean> {
     const user = json.users?.[0];
     const email = (user?.email ?? '').toLowerCase();
     const verified = user?.emailVerified === true;
-    if (email !== ADMIN_EMAIL.toLowerCase() || !verified) {
+    if (!authorizedEmails.includes(email) || !verified) {
       res.status(403).json({error: 'Signed-in account is not authorized as admin.'});
       return false;
     }
@@ -183,6 +227,7 @@ async function requireAdmin(req: Request, res: Response): Promise<boolean> {
       if (v.exp <= nowSec) verifiedTokenCache.delete(k);
     }
     verifiedTokenCache.set(tokenHash, {email, exp: cacheExp});
+    res.locals.adminEmail = email;
     return true;
   } catch {
     res.status(401).json({error: 'Failed to verify admin Google ID token.'});
@@ -1401,6 +1446,77 @@ async function startServer(): Promise<void> {
       totalDataBytes: dataBytes + totalMediaBytes,
       galleryCount: Object.keys(gallery).length,
       installsCount: Object.keys(installs).length,
+    });
+  });
+
+  // 11. Admin Session Verification & Dynamic Authorized Emails
+  app.post('/api/admin/verify-session', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const [adminEmails, projectId] = await Promise.all([
+      getAuthorizedAdminEmails(),
+      getAppletProjectId(),
+    ]);
+    res.json({
+      ok: true,
+      email: String(res.locals.adminEmail || adminEmails[0] || DEFAULT_ADMIN_EMAIL),
+      adminEmails,
+      projectId,
+    });
+  });
+
+  app.get('/api/admin/authorized-emails', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const [adminEmails, projectId] = await Promise.all([
+      getAuthorizedAdminEmails(),
+      getAppletProjectId(),
+    ]);
+    res.json({
+      adminEmails,
+      projectId,
+    });
+  });
+
+  app.put('/api/admin/authorized-emails', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const body = (req.body ?? {}) as {adminEmails?: unknown};
+    if (!Array.isArray(body.adminEmails)) {
+      res.status(400).json({error: 'adminEmails array is required.'});
+      return;
+    }
+
+    const cleaned: string[] = [];
+    const seen = new Set<string>();
+    for (const item of body.adminEmails) {
+      if (typeof item !== 'string') continue;
+      const email = item.trim().toLowerCase();
+      if (!email) continue;
+      if (!isValidEmail(email)) {
+        res.status(400).json({error: `Invalid email address: ${item}`});
+        return;
+      }
+      if (!seen.has(email)) {
+        seen.add(email);
+        cleaned.push(email);
+      }
+      if (cleaned.length >= 5) break;
+    }
+
+    if (cleaned.length === 0) {
+      res.status(400).json({error: 'At least one valid admin email is required.'});
+      return;
+    }
+
+    await withLock('admin_auth', async () => {
+      await writeJsonFile(ADMIN_AUTH_FILE, {
+        adminEmails: cleaned,
+        updatedAt: Date.now(),
+      });
+    });
+    verifiedTokenCache.clear();
+
+    res.json({
+      ok: true,
+      adminEmails: cleaned,
     });
   });
 

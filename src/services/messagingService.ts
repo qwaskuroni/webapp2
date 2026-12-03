@@ -1,5 +1,6 @@
 import {getAdminIdToken} from '../config/firebase';
 import type {
+  AdminSessionVerification,
   BrandProfile,
   CallLogOutcome,
   CallLogType,
@@ -442,7 +443,7 @@ class HostingMessagingService implements MessagingService {
     const token = await getAdminIdToken();
     if (!token) {
       throw new Error(
-        'Please sign in with your admin Google account (waskuroni59@gmail.com).',
+        'Please sign in with your authorized admin Google account.',
       );
     }
     const headers = new Headers(init?.headers ?? {});
@@ -2700,6 +2701,24 @@ class HostingMessagingService implements MessagingService {
 
   async getHostingStorageStats(): Promise<HostingStorageStats> {
     return this.adminFetchJson<HostingStorageStats>('/api/admin/storage-stats');
+  }
+
+  async verifyAdminSession(): Promise<AdminSessionVerification> {
+    return this.adminFetchJson<AdminSessionVerification>(
+      '/api/admin/verify-session',
+      {method: 'POST'},
+    );
+  }
+
+  async updateAuthorizedAdminEmails(adminEmails: string[]): Promise<string[]> {
+    const res = await this.adminFetchJson<{ok?: boolean; adminEmails?: string[]}>(
+      '/api/admin/authorized-emails',
+      {
+        method: 'PUT',
+        body: JSON.stringify({adminEmails}),
+      },
+    );
+    return Array.isArray(res.adminEmails) ? res.adminEmails : adminEmails;
   }
 }
 

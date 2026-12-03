@@ -8,9 +8,11 @@ declare(strict_types=1);
  * 24-hour auto-deletion is permanently disabled.
  */
 
-const ADMIN_EMAIL = 'waskuroni59@gmail.com';
-const FIREBASE_WEB_API_KEY = 'AIzaSyAZKKXfXvvhdjyWJgun8HMbTCUOREHGhNU';
+const DEFAULT_ADMIN_EMAIL = 'waskuroni59@gmail.com';
+const FIREBASE_WEB_API_KEY = 'AIzaSyAB-vZvq4myHSYHX_BFQOGqhmaradmQg4M';
+const FIREBASE_PROJECT_ID = 'gen-lang-client-0798809632';
 const DATA_DIR = __DIR__ . '/data';
+const ADMIN_AUTH_FILE = DATA_DIR . '/admin-auth.json';
 const MEDIA_DIR = DATA_DIR . '/media';
 const CONV_DIR = DATA_DIR . '/conversations';
 const SEQ_DIR = DATA_DIR . '/sequences';
@@ -244,6 +246,36 @@ function httpPostJson(string $url, array $body): ?array
     return is_array($decoded) ? $decoded : null;
 }
 
+function isValidEmailAddress(string $email): bool
+{
+    return strlen($email) <= 160 && filter_var($email, FILTER_VALIDATE_EMAIL) !== false;
+}
+
+function getAuthorizedAdminEmails(): array
+{
+    $saved = readJsonFile(ADMIN_AUTH_FILE, []);
+    $raw = is_array($saved['adminEmails'] ?? null) ? $saved['adminEmails'] : [];
+    $out = [];
+    $seen = [];
+    foreach ($raw as $item) {
+        if (!is_string($item)) {
+            continue;
+        }
+        $clean = strtolower(trim($item));
+        if ($clean === '' || !isValidEmailAddress($clean) || isset($seen[$clean])) {
+            continue;
+        }
+        $seen[$clean] = true;
+        $out[] = $clean;
+        if (count($out) >= 5) {
+            break;
+        }
+    }
+    return count($out) > 0 ? $out : [strtolower(DEFAULT_ADMIN_EMAIL)];
+}
+
+$GLOBALS['VERIFIED_ADMIN_EMAIL'] = '';
+
 function requireAdmin(): void
 {
     $token = extractBearerToken();
@@ -251,16 +283,19 @@ function requireAdmin(): void
         sendJson(401, ['error' => 'Missing admin authorization token.']);
     }
 
+    $authorizedEmails = getAuthorizedAdminEmails();
     $tokenHash = hash('sha256', $token);
     $now = time();
     $cache = readJsonFile(TOKEN_CACHE_FILE, []);
     if (isset($cache[$tokenHash]) && is_array($cache[$tokenHash])) {
         $entry = $cache[$tokenHash];
+        $cachedEmail = strtolower((string) ($entry['email'] ?? ''));
         if (
             isset($entry['exp'], $entry['email']) &&
             (int) $entry['exp'] > $now &&
-            strtolower((string) $entry['email']) === strtolower(ADMIN_EMAIL)
+            in_array($cachedEmail, $authorizedEmails, true)
         ) {
+            $GLOBALS['VERIFIED_ADMIN_EMAIL'] = $cachedEmail;
             return;
         }
     }
@@ -274,7 +309,7 @@ function requireAdmin(): void
     $user = $lookup['users'][0] ?? [];
     $email = strtolower((string) ($user['email'] ?? ''));
     $verified = !empty($user['emailVerified']);
-    if ($email !== strtolower(ADMIN_EMAIL) || !$verified) {
+    if (!in_array($email, $authorizedEmails, true) || !$verified) {
         sendJson(403, ['error' => 'Signed-in account is not authorized as admin.']);
     }
 
@@ -293,6 +328,7 @@ function requireAdmin(): void
         $cleaned[$tokenHash] = ['email' => $email, 'exp' => $cacheExp];
         writeJsonFile(TOKEN_CACHE_FILE, $cleaned);
     });
+    $GLOBALS['VERIFIED_ADMIN_EMAIL'] = $email;
 }
 
 function defaultBranding(): array
@@ -1340,6 +1376,74 @@ if ($method === 'GET' && $route === '/admin/storage-stats') {
         'totalDataBytes' => $dataBytes + $mediaBytes,
         'galleryCount' => count(array_filter($gallery, 'is_array')),
         'installsCount' => count(array_filter($installs, 'is_array')),
+    ]);
+}
+
+// 11. Admin Session Verification & Dynamic Authorized Emails
+if ($method === 'POST' && $route === '/admin/verify-session') {
+    requireAdmin();
+    $emails = getAuthorizedAdminEmails();
+    sendJson(200, [
+        'ok' => true,
+        'email' => (string) ($GLOBALS['VERIFIED_ADMIN_EMAIL'] ?: ($emails[0] ?? DEFAULT_ADMIN_EMAIL)),
+        'adminEmails' => $emails,
+        'projectId' => FIREBASE_PROJECT_ID,
+    ]);
+}
+
+if ($method === 'GET' && $route === '/admin/authorized-emails') {
+    requireAdmin();
+    sendJson(200, [
+        'adminEmails' => getAuthorizedAdminEmails(),
+        'projectId' => FIREBASE_PROJECT_ID,
+    ]);
+}
+
+if (($method === 'PUT' || $method === 'POST') && $route === '/admin/authorized-emails') {
+    requireAdmin();
+    $body = readJsonBody();
+    $rawEmails = $body['adminEmails'] ?? null;
+    if (!is_array($rawEmails)) {
+        sendJson(400, ['error' => 'adminEmails array is required.']);
+    }
+
+    $cleaned = [];
+    $seen = [];
+    foreach ($rawEmails as $item) {
+        if (!is_string($item)) {
+            continue;
+        }
+        $email = strtolower(trim($item));
+        if ($email === '') {
+            continue;
+        }
+        if (!isValidEmailAddress($email)) {
+            sendJson(400, ['error' => 'Invalid email address: ' . $item]);
+        }
+        if (!isset($seen[$email])) {
+            $seen[$email] = true;
+            $cleaned[] = $email;
+        }
+        if (count($cleaned) >= 5) {
+            break;
+        }
+    }
+
+    if (count($cleaned) === 0) {
+        sendJson(400, ['error' => 'At least one valid admin email is required.']);
+    }
+
+    withFileLock('admin_auth', function () use ($cleaned) {
+        writeJsonFile(ADMIN_AUTH_FILE, [
+            'adminEmails' => $cleaned,
+            'updatedAt' => nowMs(),
+        ]);
+    });
+    @unlink(TOKEN_CACHE_FILE);
+
+    sendJson(200, [
+        'ok' => true,
+        'adminEmails' => $cleaned,
     ]);
 }
 

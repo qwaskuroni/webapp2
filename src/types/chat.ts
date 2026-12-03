@@ -274,6 +274,15 @@ export interface MessagingService {
   renameVideoGalleryItem(videoId: string, title: string): Promise<void>;
   deleteVideoGalleryItem(videoId: string): Promise<void>;
   getHostingStorageStats(): Promise<HostingStorageStats>;
+  verifyAdminSession(): Promise<AdminSessionVerification>;
+  updateAuthorizedAdminEmails(adminEmails: string[]): Promise<string[]>;
+}
+
+export interface AdminSessionVerification {
+  ok: boolean;
+  email: string;
+  adminEmails: string[];
+  projectId: string;
 }
 
 export interface ServerCleanupResult {

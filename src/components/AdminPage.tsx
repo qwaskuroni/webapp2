@@ -48,11 +48,9 @@ import {
 } from 'lucide-react';
 import {AnimatePresence, motion} from 'motion/react';
 import {
-  ADMIN_EMAIL,
   activeFirebaseConfig,
   auth,
   googleProvider,
-  isAdminUser,
 } from '../config/firebase';
 import {
   captureVideoThumbnail,
@@ -145,6 +143,20 @@ export const AdminPage: React.FC<AdminPageProps> = ({
 }) => {
   const [authUser, setAuthUser] = useState<User | null>(() => auth.currentUser);
   const [authReady, setAuthReady] = useState<boolean>(false);
+  const [isVerifyingAdmin, setIsVerifyingAdmin] = useState<boolean>(false);
+  const [isServerAdminVerified, setIsServerAdminVerified] =
+    useState<boolean>(false);
+  const [authorizedAdminEmails, setAuthorizedAdminEmails] = useState<string[]>(
+    [],
+  );
+  const [newAdminEmailInput, setNewAdminEmailInput] = useState('');
+  const [isUpdatingAdminEmails, setIsUpdatingAdminEmails] = useState(false);
+  const [adminEmailActionError, setAdminEmailActionError] = useState<
+    string | null
+  >(null);
+  const [adminEmailActionSuccess, setAdminEmailActionSuccess] = useState<
+    string | null
+  >(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const [isSigningIn, setIsSigningIn] = useState(false);
 
@@ -322,7 +334,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
 
   const threadBottomRef = useRef<HTMLDivElement | null>(null);
 
-  const isAdmin = isAdminUser(authUser);
+  const isAdmin = Boolean(authUser && isServerAdminVerified);
 
   useEffect(() => {
     if (!brandDirty) {
@@ -362,9 +374,57 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     const unsub = onAuthStateChanged(auth, (user) => {
       setAuthUser(user);
       setAuthReady(true);
+      if (!user) {
+        setIsServerAdminVerified(false);
+        setIsVerifyingAdmin(false);
+        setAuthorizedAdminEmails([]);
+      }
     });
     return () => unsub();
   }, []);
+
+  useEffect(() => {
+    if (!authUser) {
+      setIsServerAdminVerified(false);
+      setIsVerifyingAdmin(false);
+      return;
+    }
+
+    let active = true;
+    setIsVerifyingAdmin(true);
+    setAuthError(null);
+
+    void getMessagingService()
+      .verifyAdminSession()
+      .then((res) => {
+        if (!active) return;
+        setIsServerAdminVerified(Boolean(res.ok));
+        setAuthorizedAdminEmails(
+          Array.isArray(res.adminEmails) ? res.adminEmails : [],
+        );
+      })
+      .catch((err) => {
+        if (!active) return;
+        setIsServerAdminVerified(false);
+        setAuthorizedAdminEmails([]);
+        const msg = err instanceof Error ? err.message : '';
+        if (
+          msg &&
+          !msg.toLowerCase().includes('not authorized')
+        ) {
+          setAuthError(msg);
+        }
+      })
+      .finally(() => {
+        if (active) {
+          setIsVerifyingAdmin(false);
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [authUser]);
 
   // Load conversations and saved auto-reply/video setups from Firebase
   useEffect(() => {
@@ -666,10 +726,84 @@ export const AdminPage: React.FC<AdminPageProps> = ({
 
   const handleSignOut = async () => {
     await signOut(auth).catch(() => {});
+    setIsServerAdminVerified(false);
+    setAuthorizedAdminEmails([]);
+    setAdminEmailActionError(null);
+    setAdminEmailActionSuccess(null);
     setConversations([]);
     setSelectedSessionId(null);
     setThreadMessages([]);
     setStorageStats(null);
+  };
+
+  const handleAddAuthorizedAdminEmail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const candidate = newAdminEmailInput.trim().toLowerCase();
+    setAdminEmailActionError(null);
+    setAdminEmailActionSuccess(null);
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(candidate)) {
+      setAdminEmailActionError('Please enter a valid Gmail or email address.');
+      return;
+    }
+    if (authorizedAdminEmails.includes(candidate)) {
+      setAdminEmailActionError('This email is already authorized.');
+      return;
+    }
+    if (authorizedAdminEmails.length >= 5) {
+      setAdminEmailActionError(
+        'Maximum 5 admin emails allowed. Remove an unused one first.',
+      );
+      return;
+    }
+
+    setIsUpdatingAdminEmails(true);
+    try {
+      const next = [...authorizedAdminEmails, candidate];
+      const saved =
+        await getMessagingService().updateAuthorizedAdminEmails(next);
+      setAuthorizedAdminEmails(saved);
+      setNewAdminEmailInput('');
+      setAdminEmailActionSuccess(
+        `Added ${candidate}. You can now sign in with this Google account too.`,
+      );
+      window.setTimeout(() => setAdminEmailActionSuccess(null), 3500);
+    } catch (err) {
+      setAdminEmailActionError(
+        err instanceof Error ? err.message : 'Failed to update admin emails.',
+      );
+    } finally {
+      setIsUpdatingAdminEmails(false);
+    }
+  };
+
+  const handleRemoveAuthorizedAdminEmail = async (emailToRemove: string) => {
+    setAdminEmailActionError(null);
+    setAdminEmailActionSuccess(null);
+    if (authorizedAdminEmails.length <= 1) {
+      setAdminEmailActionError('At least one admin email must remain active.');
+      return;
+    }
+    setIsUpdatingAdminEmails(true);
+    try {
+      const next = authorizedAdminEmails.filter((e) => e !== emailToRemove);
+      const saved =
+        await getMessagingService().updateAuthorizedAdminEmails(next);
+      setAuthorizedAdminEmails(saved);
+      setAdminEmailActionSuccess(`Removed ${emailToRemove} from admin access.`);
+      window.setTimeout(() => setAdminEmailActionSuccess(null), 3000);
+      if (
+        authUser?.email?.toLowerCase() === emailToRemove.toLowerCase()
+      ) {
+        await handleSignOut();
+      }
+    } catch (err) {
+      setAdminEmailActionError(
+        err instanceof Error ? err.message : 'Failed to remove admin email.',
+      );
+    } finally {
+      setIsUpdatingAdminEmails(false);
+    }
   };
 
   const copyTextSynchronously = (text: string): boolean => {
@@ -1783,7 +1917,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       </header>
 
       {/* Auth Gate or Organized Multi-Section Workspace */}
-      {!authReady ? (
+      {!authReady || (authUser && isVerifyingAdmin) ? (
         <div className="flex-1 flex items-center justify-center">
           <div className="w-6 h-6 rounded-full border-2 border-white/15 border-t-emerald-400 animate-spin" />
         </div>
@@ -1801,11 +1935,11 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                 Sign in with your authorized Google account to manage customer
                 messages, auto-replies, video calls, and hosting storage.
               </p>
-              <p className="mt-2 text-[11px] text-[#6B7280] font-mono">
-                Storage Backend: Self-Hosted Server
+              <p className="mt-2 text-[11px] text-[#6B7280] font-mono break-all">
+                Firebase Auth: {activeFirebaseConfig.projectId}
               </p>
               <p className="mt-0.5 text-[11px] text-[#6B7280]">
-                Authorized Admin: {ADMIN_EMAIL}
+                Storage Backend: Self-Hosted Server
               </p>
             </div>
 
@@ -1813,7 +1947,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
               <div className="rounded-xl bg-amber-500/12 border border-amber-500/25 p-3 text-xs text-amber-200 space-y-2">
                 <p>
                   Signed in as <strong>{authUser.email}</strong>, which is not
-                  the authorized admin ({ADMIN_EMAIL}).
+                  authorized as an admin on this server.
                 </p>
                 <button
                   type="button"
@@ -1875,7 +2009,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
 
               <div className="p-4 border-t border-white/[0.07] text-xs text-[#6B7280] space-y-1">
                 <p className="text-[#9CA3AF] font-medium truncate">
-                  {authUser?.email || ADMIN_EMAIL}
+                  {authUser?.email || 'Admin'}
                 </p>
                 <p>
                   {isOnline ? 'Online' : 'Offline'} ·{' '}
@@ -1924,7 +2058,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
 
                   <div className="p-4 border-t border-white/[0.08] text-xs text-[#6B7280] space-y-1">
                     <p className="text-[#9CA3AF] font-medium truncate">
-                      {authUser?.email || ADMIN_EMAIL}
+                      {authUser?.email || 'Admin'}
                     </p>
                     <p>
                       {isOnline ? 'Online' : 'Offline'} ·{' '}
@@ -4179,38 +4313,131 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                     </div>
                   </section>
 
-                  {/* Admin Google Sign-In Domain Helper */}
-                  <section className="rounded-2xl bg-[#12151C] border border-white/[0.08] p-4 space-y-3">
-                    <h2 className="text-sm font-semibold text-[#F3F5F8]">
-                      Admin Google Sign-In Verification
-                    </h2>
-                    <p className="text-xs text-[#9CA3AF] leading-relaxed">
-                      Only <strong className="text-[#E5E7EB]">{ADMIN_EMAIL}</strong>{' '}
-                      can access the admin dashboard and write admin settings or
-                      videos to your hosting server. If you move to a new domain,
-                      add the hostname below to Firebase Authentication →
-                      Settings → Authorized domains:
-                    </p>
+                  {/* Admin Google Sign-In & Authorized Emails */}
+                  <section className="rounded-2xl bg-[#12151C] border border-white/[0.08] p-4 space-y-4">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h2 className="text-sm font-semibold text-[#F3F5F8]">
+                          Admin Google Login &amp; Firebase Project
+                        </h2>
+                        <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/30 text-[11px] font-mono text-emerald-300">
+                          {activeFirebaseConfig.projectId}
+                        </span>
+                      </div>
+                      <p className="text-xs text-[#9CA3AF] leading-relaxed">
+                        Manage which Google/Gmail accounts are allowed to sign in
+                        to this admin panel. Changes are saved directly on your
+                        hosting server.
+                      </p>
+                    </div>
 
-                    <div className="flex flex-wrap items-center gap-2.5">
-                      <code className="px-3 py-2 rounded-xl bg-[#0E1117] border border-white/[0.08] text-xs font-mono text-[#E5E7EB] break-all">
-                        {typeof window !== 'undefined'
-                          ? window.location.hostname
-                          : ''}
-                      </code>
+                    <div className="space-y-2">
+                      {authorizedAdminEmails.map((email) => {
+                        const isCurrent =
+                          authUser?.email?.toLowerCase() ===
+                          email.toLowerCase();
+                        return (
+                          <div
+                            key={email}
+                            className="rounded-xl bg-[#0E1117] border border-white/[0.07] px-3 py-2.5 flex items-center justify-between gap-3"
+                          >
+                            <div className="min-w-0 flex items-center gap-2">
+                              <span className="text-xs font-medium text-[#F3F5F8] truncate">
+                                {email}
+                              </span>
+                              {isCurrent && (
+                                <span className="px-2 py-0.5 rounded-md bg-[#0099FF]/15 text-[10px] font-semibold text-[#38BDF8] shrink-0">
+                                  Signed In
+                                </span>
+                              )}
+                            </div>
 
+                            {authorizedAdminEmails.length > 1 && (
+                              <button
+                                type="button"
+                                disabled={isUpdatingAdminEmails}
+                                onClick={() =>
+                                  void handleRemoveAuthorizedAdminEmail(email)
+                                }
+                                aria-label={`Remove ${email}`}
+                                className="min-h-[34px] px-2.5 rounded-lg bg-white/[0.05] hover:bg-rose-500/20 text-xs text-[#9CA3AF] hover:text-rose-300 flex items-center gap-1 transition-colors shrink-0"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                <span>Remove</span>
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    <form
+                      onSubmit={(e) => void handleAddAuthorizedAdminEmail(e)}
+                      className="flex flex-col sm:flex-row gap-2"
+                    >
+                      <input
+                        type="email"
+                        value={newAdminEmailInput}
+                        onChange={(e) => setNewAdminEmailInput(e.target.value)}
+                        placeholder="Add new admin Gmail (e.g. newname@gmail.com)"
+                        aria-label="New admin Gmail address"
+                        className="flex-1 min-h-[42px] rounded-xl bg-[#0E1117] border border-white/[0.08] px-3.5 text-xs sm:text-sm text-[#F3F5F8] placeholder:text-[#6B7280] focus:outline-none focus:border-[#0099FF]/60"
+                      />
                       <button
-                        type="button"
-                        onClick={() => void handleCopyHostname()}
-                        className="min-h-[38px] px-3 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-xs font-medium text-[#E5E7EB] flex items-center gap-1.5 transition-colors"
+                        type="submit"
+                        disabled={isUpdatingAdminEmails}
+                        className="min-h-[42px] px-4 rounded-xl bg-[#0099FF] hover:bg-[#19A5FF] disabled:opacity-50 text-xs sm:text-sm font-semibold text-white flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
                       >
-                        <Copy className="w-3.5 h-3.5 text-[#0099FF]" />
+                        <Plus className="w-4 h-4" />
                         <span>
-                          {copiedHelperKey === 'domain'
-                            ? 'Domain Copied!'
-                            : 'Copy App Domain'}
+                          {isUpdatingAdminEmails
+                            ? 'Saving...'
+                            : 'Add Login Email'}
                         </span>
                       </button>
+                    </form>
+
+                    {adminEmailActionError && (
+                      <div className="rounded-xl bg-rose-500/12 border border-rose-500/25 px-3 py-2 text-xs text-rose-200">
+                        {adminEmailActionError}
+                      </div>
+                    )}
+                    {adminEmailActionSuccess && (
+                      <div className="rounded-xl bg-emerald-500/12 border border-emerald-500/25 px-3 py-2 text-xs text-emerald-200">
+                        {adminEmailActionSuccess}
+                      </div>
+                    )}
+
+                    <div className="pt-2 border-t border-white/[0.07] space-y-2.5">
+                      <p className="text-xs text-[#9CA3AF] leading-relaxed">
+                        If you deploy on a custom domain, add this hostname in
+                        Firebase Console →{' '}
+                        <code className="text-[#E5E7EB]">
+                          {activeFirebaseConfig.projectId}
+                        </code>{' '}
+                        → Authentication → Settings → Authorized domains:
+                      </p>
+
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <code className="px-3 py-2 rounded-xl bg-[#0E1117] border border-white/[0.08] text-xs font-mono text-[#E5E7EB] break-all">
+                          {typeof window !== 'undefined'
+                            ? window.location.hostname
+                            : ''}
+                        </code>
+
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyHostname()}
+                          className="min-h-[38px] px-3 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-xs font-medium text-[#E5E7EB] flex items-center gap-1.5 transition-colors"
+                        >
+                          <Copy className="w-3.5 h-3.5 text-[#0099FF]" />
+                          <span>
+                            {copiedHelperKey === 'domain'
+                              ? 'Domain Copied!'
+                              : 'Copy App Domain'}
+                          </span>
+                        </button>
+                      </div>
                     </div>
                   </section>
                 </div>
