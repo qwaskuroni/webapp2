@@ -79,7 +79,6 @@ function main() {
   }
 
   let sslAllow = true;
-  let rootEntries = [];
 
   const probeScript = (useSsl) => `
 set cmd:fail-exit true
@@ -90,6 +89,7 @@ set ftp:passive-mode true
 set net:max-retries 2
 set net:timeout 20
 open -u "${escapeLftp(username)}","${escapeLftp(password)}" "${escapeLftp(server)}"
+pwd
 cls -1
 bye
 `;
@@ -109,25 +109,36 @@ bye
     probeRes = plainRes;
   }
 
-  rootEntries = (probeRes.stdout || '')
+  const probeLines = (probeRes.stdout || '')
     .split(/\r?\n/)
-    .map((line) => line.trim().replace(/\/+$/, ''))
+    .map((line) => line.trim())
     .filter(Boolean);
+
+  const remotePwd = probeLines[0] || '';
+  const rootEntries = probeLines
+    .slice(1)
+    .map((line) => line.replace(/\/+$/, ''))
+    .filter(Boolean);
+
+  console.log(`FTP login directory: ${remotePwd || '(unknown)'}`);
+  console.log(`Top-level entries found: ${rootEntries.slice(0, 15).join(', ') || '(empty)'}`);
 
   const hasPublicHtmlInRoot = rootEntries.includes('public_html');
   let targetDir = requestedDir;
 
-  if (!targetDir) {
-    targetDir = hasPublicHtmlInRoot ? 'public_html' : '.';
+  if (hasPublicHtmlInRoot && (!targetDir || targetDir === '.' || targetDir === '/')) {
+    targetDir = 'public_html';
+  } else if (!targetDir || targetDir === '/') {
+    targetDir = '.';
   } else if (
     (targetDir === '/public_html' || targetDir === 'public_html') &&
     !hasPublicHtmlInRoot
   ) {
     console.log(
-      'FTP account is already rooted inside public_html; deploying to FTP root (.).',
+      'FTP account is already rooted inside public_html; deploying to current FTP directory (.).',
     );
     targetDir = '.';
-  } else if (targetDir.startsWith('/') && targetDir !== '/') {
+  } else if (targetDir.startsWith('/')) {
     const relativeCandidate = targetDir.replace(/^\/+/, '');
     const firstSegment = relativeCandidate.split('/')[0];
     if (rootEntries.includes(firstSegment)) {
@@ -142,9 +153,13 @@ bye
   const cdBlock =
     targetDir === '.' || targetDir === ''
       ? ''
-      : targetDir === '/'
-        ? 'cd "/"\n'
-        : `set cmd:fail-exit false\nmkdir -p "${escapeLftp(targetDir)}"\nset cmd:fail-exit true\ncd "${escapeLftp(targetDir)}"\n`;
+      : `set cmd:fail-exit false\nmkdir -p "${escapeLftp(targetDir)}"\nset cmd:fail-exit true\ncd "${escapeLftp(targetDir)}"\n`;
+
+  const hasAssetsDir = fs.existsSync(path.join(distDir, 'assets'));
+
+  const assetsBlock = hasAssetsDir
+    ? `set cmd:fail-exit false\nmkdir -p "assets"\nset cmd:fail-exit true\nmirror --reverse --delete --no-perms --verbose --parallel=2 "./dist/assets" "assets"\n`
+    : '';
 
   const forceUploadLines = ['index.html', '.htaccess', 'manifest.webmanifest', 'sw.js']
     .filter((file) => fs.existsSync(path.join(distDir, file)))
@@ -161,8 +176,8 @@ set ftp:list-options -a
 set net:max-retries 3
 set net:timeout 25
 open -u "${escapeLftp(username)}","${escapeLftp(password)}" "${escapeLftp(server)}"
-${cdBlock}mirror --reverse --delete --no-perms --verbose --parallel=2 --exclude-glob ".git*" --exclude-glob ".well-known/" --exclude-glob ".well-known/**" --exclude-glob "cgi-bin/" --exclude-glob "cgi-bin/**" --exclude-glob ".ftpquota" --exclude-glob "error_log" "./dist" "."
-${forceUploadLines}
+${cdBlock}mirror --reverse --no-perms --verbose --parallel=2 --exclude-glob "assets/" --exclude-glob "assets/**" --exclude-glob ".git*" "./dist" "."
+${assetsBlock}${forceUploadLines}
 bye
 `;
 
