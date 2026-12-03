@@ -1,17 +1,4 @@
-import {
-  collection,
-  doc,
-  getDocs,
-  orderBy,
-  query,
-  serverTimestamp,
-  writeBatch,
-} from 'firebase/firestore';
-import {
-  OperationType,
-  db,
-  handleFirestoreError,
-} from '../config/firebase';
+import {getAdminIdToken} from '../config/firebase';
 import {
   deleteMediaBlob,
   getAudioUrl,
@@ -20,35 +7,105 @@ import {
   saveMediaBlob,
 } from './mediaStorage';
 
-const CHUNK_SIZE = 320_000;
+// 768 KB binary chunks keep every HTTP upload well below PHP post_max_size / Apache limits
+const UPLOAD_CHUNK_BYTES = 768 * 1024;
+const MAX_VIDEO_BYTES = 100 * 1024 * 1024;
+const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
+const NEGATIVE_CACHE_TTL_MS = 2 * 60 * 1000;
 
-function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result !== 'string') {
-        reject(new Error('Failed to encode audio blob'));
-        return;
-      }
-      const commaIdx = reader.result.indexOf(',');
-      resolve(commaIdx >= 0 ? reader.result.slice(commaIdx + 1) : reader.result);
-    };
-    reader.onerror = () => reject(new Error('Failed to read audio blob'));
-    reader.readAsDataURL(blob);
-  });
+const missingAudioCache = new Map<string, number>();
+const missingVideoCache = new Map<string, number>();
+const pendingAudioProbes = new Map<string, Promise<string | null>>();
+const pendingVideoProbes = new Map<string, Promise<string | null>>();
+
+function getHostingMediaUrl(mediaId: string): string {
+  return `/api/media/${encodeURIComponent(mediaId)}`;
 }
 
-function base64ToBlob(base64: string, mimeType: string): Blob {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
+async function buildMediaAuthHeaders(mediaId: string): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/octet-stream',
+  };
+  if (!mediaId.startsWith('voice_')) {
+    const token = await getAdminIdToken();
+    if (!token) {
+      throw new Error('Please sign in with your admin Google account to upload media.');
+    }
+    headers.Authorization = `Bearer ${token}`;
+    headers['X-Admin-Token'] = token;
   }
-  return new Blob([bytes], {type: mimeType || 'audio/mpeg'});
+  return headers;
+}
+
+async function uploadBlobChunksToHosting(
+  mediaId: string,
+  blob: Blob,
+  mimeType: string,
+  fileName: string,
+  onProgress?: (percent: number) => void,
+): Promise<void> {
+  const safeId = mediaId.trim();
+  if (!safeId) {
+    throw new Error('Invalid media identifier.');
+  }
+
+  const headers = await buildMediaAuthHeaders(safeId);
+  const totalBytes = Math.max(1, blob.size);
+  const totalChunks = Math.max(1, Math.ceil(totalBytes / UPLOAD_CHUNK_BYTES));
+  if (totalChunks > 160) {
+    throw new Error('Media file exceeds the ~100 MB hosting upload limit.');
+  }
+
+  for (let index = 0; index < totalChunks; index++) {
+    const start = index * UPLOAD_CHUNK_BYTES;
+    const end = Math.min(blob.size, start + UPLOAD_CHUNK_BYTES);
+    const slice = blob.slice(start, end);
+
+    const params = new URLSearchParams({
+      id: safeId,
+      index: String(index),
+      totalChunks: String(totalChunks),
+      mimeType: mimeType || 'application/octet-stream',
+      fileName: fileName || '',
+    });
+
+    const res = await fetch(`/api/media/upload-chunk?${params.toString()}`, {
+      method: 'POST',
+      headers,
+      body: slice,
+    });
+
+    if (!res.ok) {
+      let msg = `Hosting media upload failed (HTTP ${res.status})`;
+      try {
+        const errBody = (await res.json()) as {error?: string};
+        if (errBody?.error) msg = errBody.error;
+      } catch {
+        // Use fallback message
+      }
+      throw new Error(msg);
+    }
+
+    onProgress?.(Math.min(100, Math.round(((index + 1) / totalChunks) * 100)));
+  }
+}
+
+export async function mediaExistsOnHosting(mediaId: string): Promise<boolean> {
+  const safeId = mediaId.trim();
+  if (!safeId) return false;
+  try {
+    const res = await fetch(getHostingMediaUrl(safeId), {
+      method: 'HEAD',
+      cache: 'no-store',
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 /**
- * Uploads an audio Blob as bounded Firestore chunk documents (<500KB each)
+ * Uploads an audio Blob directly to the hosting server (/api/media/upload-chunk)
  * and caches it locally in IndexedDB for instant playback.
  */
 export async function uploadAudioToFirestore(
@@ -56,52 +113,26 @@ export async function uploadAudioToFirestore(
   blob: Blob,
   mimeType: string,
 ): Promise<string> {
+  if (blob.size > MAX_AUDIO_BYTES) {
+    throw new Error('Audio file is too large (max 25 MB).');
+  }
   const localUrl = await saveAudioBlob(audioId, blob);
-  const base64 = await blobToBase64(blob);
-  const totalChunks = Math.max(1, Math.ceil(base64.length / CHUNK_SIZE));
-
-  if (totalChunks > 100) {
-    throw new Error('Audio file is too large for Firestore storage.');
-  }
-
-  const chunksPath = `audioFiles/${audioId}/chunks`;
-  try {
-    // Commit in batches of up to 10 chunks
-    for (let start = 0; start < totalChunks; start += 10) {
-      const batch = writeBatch(db);
-      const end = Math.min(totalChunks, start + 10);
-      for (let i = start; i < end; i++) {
-        const chunkData = base64.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
-        const chunkRef = doc(db, chunksPath, `chunk_${i}`);
-        batch.set(chunkRef, {
-          index: i,
-          totalChunks,
-          mimeType: mimeType || 'audio/mpeg',
-          data: chunkData,
-          createdAt: serverTimestamp(),
-        });
-      }
-      await batch.commit();
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, chunksPath);
-  }
-
+  await uploadBlobChunksToHosting(
+    audioId,
+    blob,
+    mimeType || 'audio/mpeg',
+    `${audioId}.audio`,
+  );
   missingAudioCache.delete(audioId);
   return localUrl;
 }
 
-const NEGATIVE_CACHE_TTL_MS = 2 * 60 * 1000;
-const missingAudioCache = new Map<string, number>();
-const pendingDownloads = new Map<string, Promise<string | null>>();
-
 /**
- * Resolves an audioId to a playable object URL, fetching chunks from Firestore
- * if not yet cached in local IndexedDB.
+ * Resolves an audioId to a playable URL (IndexedDB cache first, else hosting server).
  */
 export async function resolveFirestoreAudioUrl(
   audioId: string,
-  fallbackMimeType = 'audio/mpeg',
+  _fallbackMimeType = 'audio/mpeg',
 ): Promise<string | null> {
   const cached = await getAudioUrl(audioId);
   if (cached) return cached;
@@ -111,55 +142,32 @@ export async function resolveFirestoreAudioUrl(
     return null;
   }
 
-  const existingPromise = pendingDownloads.get(audioId);
+  const existingPromise = pendingAudioProbes.get(audioId);
   if (existingPromise) return existingPromise;
 
   const task = (async (): Promise<string | null> => {
-    const chunksPath = `audioFiles/${audioId}/chunks`;
     try {
-      const q = query(collection(db, chunksPath), orderBy('index', 'asc'));
-      const snap = await getDocs(q);
-      if (snap.empty) {
-        missingAudioCache.set(audioId, Date.now());
-        return null;
-      }
-
-      let mimeType = fallbackMimeType;
-      const parts: string[] = [];
-      snap.forEach((docSnap) => {
-        const d = docSnap.data();
-        if (typeof d.mimeType === 'string' && d.mimeType) {
-          mimeType = d.mimeType;
-        }
-        if (typeof d.data === 'string') {
-          parts.push(d.data);
-        }
-      });
-
-      if (parts.length === 0) {
+      const exists = await mediaExistsOnHosting(audioId);
+      if (!exists) {
         missingAudioCache.set(audioId, Date.now());
         return null;
       }
       missingAudioCache.delete(audioId);
-      const blob = base64ToBlob(parts.join(''), mimeType);
-      return await saveAudioBlob(audioId, blob);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.GET, chunksPath);
+      return getHostingMediaUrl(audioId);
+    } catch {
+      return null;
     } finally {
-      pendingDownloads.delete(audioId);
+      pendingAudioProbes.delete(audioId);
     }
   })();
 
-  pendingDownloads.set(audioId, task);
+  pendingAudioProbes.set(audioId, task);
   return task;
 }
 
-const missingVideoCache = new Map<string, number>();
-const pendingVideoDownloads = new Map<string, Promise<string | null>>();
-
 /**
- * Uploads a welcome/custom video Blob as bounded Firestore chunk documents (<500KB each, max 450 chunks)
- * and caches it locally in IndexedDB for smooth playback.
+ * Uploads a welcome/custom video Blob to the hosting server in 768 KB binary chunks
+ * and caches it locally in IndexedDB for smooth previewing.
  */
 export async function uploadVideoToFirestore(
   videoId: string,
@@ -167,50 +175,30 @@ export async function uploadVideoToFirestore(
   mimeType: string,
   onProgress?: (percent: number) => void,
 ): Promise<string> {
-  const localUrl = await saveMediaBlob(videoId, blob);
-  const base64 = await blobToBase64(blob);
-  const totalChunks = Math.max(1, Math.ceil(base64.length / CHUNK_SIZE));
-
-  if (totalChunks > 450) {
+  if (blob.size > MAX_VIDEO_BYTES) {
     throw new Error(
-      'Video file is too large for Firestore storage (max ~100 MB).',
+      'Video file is too large for hosting storage (max ~100 MB).',
     );
   }
-
-  const chunksPath = `videoFiles/${videoId}/chunks`;
-  try {
-    for (let start = 0; start < totalChunks; start += 8) {
-      const batch = writeBatch(db);
-      const end = Math.min(totalChunks, start + 8);
-      for (let i = start; i < end; i++) {
-        const chunkData = base64.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
-        const chunkRef = doc(db, chunksPath, `chunk_${i}`);
-        batch.set(chunkRef, {
-          index: i,
-          totalChunks,
-          mimeType: mimeType || 'video/mp4',
-          data: chunkData,
-          createdAt: serverTimestamp(),
-        });
-      }
-      await batch.commit();
-      onProgress?.(Math.min(100, Math.round((end / totalChunks) * 100)));
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, chunksPath);
-  }
-
+  const localUrl = await saveMediaBlob(videoId, blob);
+  await uploadBlobChunksToHosting(
+    videoId,
+    blob,
+    mimeType || 'video/mp4',
+    `${videoId}.mp4`,
+    onProgress,
+  );
   missingVideoCache.delete(videoId);
   return localUrl;
 }
 
 /**
- * Resolves a videoId to a playable object URL, fetching chunks from Firestore
- * if not yet cached in local IndexedDB.
+ * Resolves a videoId to a playable URL (IndexedDB cache first, else HTTP Range
+ * streaming URL on the hosting server).
  */
 export async function resolveFirestoreVideoUrl(
   videoId: string,
-  fallbackMimeType = 'video/mp4',
+  _fallbackMimeType = 'video/mp4',
 ): Promise<string | null> {
   const cached = await getMediaUrl(videoId);
   if (cached) return cached;
@@ -220,65 +208,55 @@ export async function resolveFirestoreVideoUrl(
     return null;
   }
 
-  const existingPromise = pendingVideoDownloads.get(videoId);
+  const existingPromise = pendingVideoProbes.get(videoId);
   if (existingPromise) return existingPromise;
 
   const task = (async (): Promise<string | null> => {
-    const chunksPath = `videoFiles/${videoId}/chunks`;
     try {
-      const q = query(collection(db, chunksPath), orderBy('index', 'asc'));
-      const snap = await getDocs(q);
-      if (snap.empty) {
-        missingVideoCache.set(videoId, Date.now());
-        return null;
-      }
-
-      let mimeType = fallbackMimeType;
-      const parts: string[] = [];
-      snap.forEach((docSnap) => {
-        const d = docSnap.data();
-        if (typeof d.mimeType === 'string' && d.mimeType) {
-          mimeType = d.mimeType;
-        }
-        if (typeof d.data === 'string') {
-          parts.push(d.data);
-        }
-      });
-
-      if (parts.length === 0) {
+      const exists = await mediaExistsOnHosting(videoId);
+      if (!exists) {
         missingVideoCache.set(videoId, Date.now());
         return null;
       }
       missingVideoCache.delete(videoId);
-      const blob = base64ToBlob(parts.join(''), mimeType);
-      return await saveMediaBlob(videoId, blob);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.GET, chunksPath);
+      return getHostingMediaUrl(videoId);
+    } catch {
+      return null;
     } finally {
-      pendingVideoDownloads.delete(videoId);
+      pendingVideoProbes.delete(videoId);
     }
   })();
 
-  pendingVideoDownloads.set(videoId, task);
+  pendingVideoProbes.set(videoId, task);
   return task;
 }
 
 /**
- * Deletes all Firestore chunks and local cached blob for a videoId.
+ * Deletes the video file from hosting storage and clears its local cached blob.
  */
 export async function deleteVideoFromFirestore(videoId: string): Promise<void> {
   const safeId = videoId.trim();
   if (!safeId) return;
-  const chunksPath = `videoFiles/${safeId}/chunks`;
-  try {
-    const snap = await getDocs(collection(db, chunksPath));
-    for (let i = 0; i < snap.docs.length; i += 400) {
-      const batch = writeBatch(db);
-      snap.docs.slice(i, i + 400).forEach((d) => batch.delete(d.ref));
-      await batch.commit();
+  const token = await getAdminIdToken();
+  if (!token) {
+    throw new Error('Admin sign-in required to delete hosted media.');
+  }
+  const res = await fetch(`/api/admin/media/${encodeURIComponent(safeId)}`, {
+    method: 'DELETE',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'X-Admin-Token': token,
+    },
+  });
+  if (!res.ok) {
+    let msg = `Failed to delete video (HTTP ${res.status})`;
+    try {
+      const errBody = (await res.json()) as {error?: string};
+      if (errBody?.error) msg = errBody.error;
+    } catch {
+      // Ignore parse error
     }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, chunksPath);
+    throw new Error(msg);
   }
   missingVideoCache.set(safeId, Date.now());
   await deleteMediaBlob(safeId);
@@ -352,8 +330,7 @@ export function captureVideoThumbnail(url: string): Promise<string> {
 }
 
 /**
- * Compresses an image data URL / file so it fits comfortably within
- * the Firestore document size limit (<= 450KB).
+ * Compresses an image data URL / file so chats load swiftly and stay lightweight.
  */
 export function compressImageForFirestore(sourceUrl: string): Promise<string> {
   return new Promise((resolve) => {
@@ -395,7 +372,7 @@ export function compressImageForFirestore(sourceUrl: string): Promise<string> {
 
 /**
  * Compresses an admin profile logo/avatar image while keeping crisp detail
- * and transparency (WebP/PNG) within Firestore document limits.
+ * and transparency (WebP/PNG).
  */
 export function compressLogoForFirestore(sourceUrl: string): Promise<string> {
   return new Promise((resolve) => {

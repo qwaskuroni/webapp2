@@ -1,7 +1,9 @@
 import express from 'express';
 import type {Request, Response} from 'express';
-import http from 'node:http';
+import crypto from 'node:crypto';
+import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
+import http from 'node:http';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 
@@ -11,444 +13,1400 @@ const __dirname = path.dirname(__filename);
 const PORT = 3000;
 const HOST = '0.0.0.0';
 const ADMIN_EMAIL = 'waskuroni59@gmail.com';
-const DATA_DIR = path.join(__dirname, 'data');
-const CONNECTIONS_FILE = path.join(DATA_DIR, 'firebase-connections.json');
+const FALLBACK_FIREBASE_WEB_API_KEY = 'AIzaSyAZKKXfXvvhdjyWJgun8HMbTCUOREHGhNU';
 const APPLET_CONFIG_FILE = path.join(__dirname, 'firebase-applet-config.json');
-const FIRESTORE_RULES_FILE = path.join(__dirname, 'firestore.rules');
 
-export interface StoredFirebaseConnection {
-  id: string;
-  label: string;
-  projectId: string;
-  appId: string;
-  apiKey: string;
-  authDomain: string;
-  firestoreDatabaseId: string;
-  storageBucket: string;
-  messagingSenderId: string;
-  measurementId: string;
-  oAuthClientId: string;
-  recaptchaSiteKey: string;
-  createdAt: number;
-  updatedAt: number;
+const STORE_DIR = path.join(__dirname, 'data', 'hosting-store');
+const MEDIA_DIR = path.join(STORE_DIR, 'media');
+const CONV_DIR = path.join(STORE_DIR, 'conversations');
+const SEQ_DIR = path.join(STORE_DIR, 'sequences');
+
+const VALID_SEQUENCES = new Set([
+  'welcome',
+  'secondReply',
+  'thirdReply',
+  'fourthReply',
+  'afterCall',
+  'repeatCall',
+  'codePrompt',
+  'postCodeReply',
+]);
+
+const locks = new Map<string, Promise<unknown>>();
+const verifiedTokenCache = new Map<string, {email: string; exp: number}>();
+
+function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = locks.get(key) ?? Promise.resolve();
+  const next = prev.then(fn, fn);
+  locks.set(
+    key,
+    next.then(
+      () => undefined,
+      () => undefined,
+    ),
+  );
+  return next;
 }
 
-interface ConnectionsRegistry {
-  activeId: string;
-  connections: StoredFirebaseConnection[];
-  updatedAt: number;
+async function ensureStorageDirs(): Promise<void> {
+  await Promise.all([
+    fs.mkdir(STORE_DIR, {recursive: true}),
+    fs.mkdir(MEDIA_DIR, {recursive: true}),
+    fs.mkdir(CONV_DIR, {recursive: true}),
+    fs.mkdir(SEQ_DIR, {recursive: true}),
+  ]);
 }
 
-const DEFAULT_CONNECTIONS: ConnectionsRegistry = {
-  activeId: 'conn_web_1e559',
-  updatedAt: Date.now(),
-  connections: [
-    {
-      id: 'conn_web_1e559',
-      label: 'Primary Firebase (web-1e559)',
-      projectId: 'web-1e559',
-      appId: '1:357762951872:web:67d7cbe5f0606fd848db25',
-      apiKey: 'AIzaSyAZKKXfXvvhdjyWJgun8HMbTCUOREHGhNU',
-      authDomain: 'web-1e559.firebaseapp.com',
-      firestoreDatabaseId: '(default)',
-      storageBucket: 'web-1e559.firebasestorage.app',
-      messagingSenderId: '357762951872',
-      measurementId: 'G-S5SPRKJJHN',
-      oAuthClientId: '',
-      recaptchaSiteKey: '',
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    },
-  ],
-};
+function isValidId(id: string): boolean {
+  return /^[a-zA-Z0-9_-]{1,128}$/.test(id);
+}
 
-function sanitizeString(value: unknown, maxLen: number): string {
+function isValidSessionId(id: string): boolean {
+  return /^[a-zA-Z0-9_-]{16,64}$/.test(id);
+}
+
+function sanitizeStr(value: unknown, maxLen: number): string {
   if (typeof value !== 'string') return '';
   return value.trim().slice(0, maxLen);
 }
 
-function validateConnectionInput(
-  body: unknown,
-): {error?: string; data?: Omit<StoredFirebaseConnection, 'id' | 'createdAt' | 'updatedAt'>} {
-  if (!body || typeof body !== 'object') {
-    return {error: 'Invalid request payload.'};
+async function readJsonFile<T>(filePath: string, fallback: T): Promise<T> {
+  try {
+    const raw = await fs.readFile(filePath, 'utf-8');
+    if (!raw.trim()) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
   }
-  const raw = body as Record<string, unknown>;
-  const projectId = sanitizeString(raw.projectId, 128);
-  const apiKey = sanitizeString(raw.apiKey, 256);
-  const appId = sanitizeString(raw.appId, 256);
-  const authDomain =
-    sanitizeString(raw.authDomain, 256) ||
-    (projectId ? `${projectId}.firebaseapp.com` : '');
-  const firestoreDatabaseId =
-    sanitizeString(raw.firestoreDatabaseId, 128) || '(default)';
-  const label =
-    sanitizeString(raw.label, 80) || (projectId ? `Firebase (${projectId})` : '');
-  const storageBucket =
-    sanitizeString(raw.storageBucket, 256) ||
-    (projectId ? `${projectId}.firebasestorage.app` : '');
-  const messagingSenderId = sanitizeString(raw.messagingSenderId, 64);
-  const measurementId = sanitizeString(raw.measurementId, 64);
-  const oAuthClientId = sanitizeString(raw.oAuthClientId, 256);
-  const recaptchaSiteKey = sanitizeString(raw.recaptchaSiteKey, 256);
-
-  if (!projectId || !/^[a-z0-9-]+$/.test(projectId)) {
-    return {
-      error:
-        'Invalid projectId. Use lowercase letters, numbers, and hyphens only.',
-    };
-  }
-  if (!apiKey || apiKey.length < 10) {
-    return {error: 'Valid Firebase apiKey is required.'};
-  }
-  if (!appId || appId.length < 8) {
-    return {error: 'Valid Firebase appId is required.'};
-  }
-  if (!authDomain || !/^[a-zA-Z0-9.-]+$/.test(authDomain)) {
-    return {error: 'Valid Firebase authDomain is required.'};
-  }
-  if (
-    firestoreDatabaseId !== '(default)' &&
-    !/^[a-zA-Z0-9_-]{1,128}$/.test(firestoreDatabaseId)
-  ) {
-    return {
-      error:
-        'Invalid firestoreDatabaseId. Use "(default)" or an alphanumeric/hyphen database ID.',
-    };
-  }
-
-  return {
-    data: {
-      label,
-      projectId,
-      appId,
-      apiKey,
-      authDomain,
-      firestoreDatabaseId,
-      storageBucket,
-      messagingSenderId,
-      measurementId,
-      oAuthClientId,
-      recaptchaSiteKey,
-    },
-  };
 }
 
-async function readRegistry(): Promise<ConnectionsRegistry> {
+async function writeJsonFile(filePath: string, data: unknown): Promise<void> {
+  await fs.mkdir(path.dirname(filePath), {recursive: true});
+  const tmp = `${filePath}.tmp.${crypto.randomBytes(4).toString('hex')}`;
+  await fs.writeFile(tmp, JSON.stringify(data, null, 2), 'utf-8');
+  await fs.rename(tmp, filePath);
+}
+
+async function getFirebaseWebApiKey(): Promise<string> {
   try {
-    const raw = await fs.readFile(CONNECTIONS_FILE, 'utf-8');
-    const parsed = JSON.parse(raw) as ConnectionsRegistry;
-    if (
-      parsed &&
-      Array.isArray(parsed.connections) &&
-      parsed.connections.length > 0
-    ) {
-      const activeExists = parsed.connections.some(
-        (c) => c.id === parsed.activeId,
-      );
-      return {
-        activeId: activeExists ? parsed.activeId : parsed.connections[0].id,
-        connections: parsed.connections,
-        updatedAt:
-          typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
-      };
+    const raw = await fs.readFile(APPLET_CONFIG_FILE, 'utf-8');
+    const parsed = JSON.parse(raw) as {apiKey?: unknown};
+    if (typeof parsed.apiKey === 'string' && parsed.apiKey.trim()) {
+      return parsed.apiKey.trim();
     }
   } catch {
-    // Initialize default file on first run
+    // Fallback
   }
-  await writeRegistry(DEFAULT_CONNECTIONS);
-  return DEFAULT_CONNECTIONS;
+  return FALLBACK_FIREBASE_WEB_API_KEY;
 }
 
-async function writeRegistry(registry: ConnectionsRegistry): Promise<void> {
-  await fs.mkdir(DATA_DIR, {recursive: true});
-  await fs.writeFile(
-    CONNECTIONS_FILE,
-    JSON.stringify(registry, null, 2),
-    'utf-8',
-  );
-}
-
-async function syncAppletConfigFile(
-  conn: StoredFirebaseConnection,
-): Promise<void> {
-  try {
-    const payload = {
-      projectId: conn.projectId,
-      appId: conn.appId,
-      apiKey: conn.apiKey,
-      authDomain: conn.authDomain,
-      firestoreDatabaseId: conn.firestoreDatabaseId || '(default)',
-      storageBucket: conn.storageBucket || '',
-      messagingSenderId: conn.messagingSenderId || '',
-      measurementId: conn.measurementId || '',
-      oAuthClientId: conn.oAuthClientId || '',
-      recaptchaSiteKey: conn.recaptchaSiteKey || '',
-    };
-    await fs.writeFile(
-      APPLET_CONFIG_FILE,
-      `${JSON.stringify(payload, null, 2)}\n`,
-      'utf-8',
-    );
-  } catch {
-    // Non-fatal if running in read-only filesystem
+function extractAdminToken(req: Request): string {
+  const xToken = req.headers['x-admin-token'];
+  const authHeader = req.headers.authorization;
+  const candidates = [
+    typeof xToken === 'string' ? xToken : '',
+    typeof authHeader === 'string' ? authHeader : '',
+  ];
+  for (const val of candidates) {
+    const trimmed = val.trim();
+    if (!trimmed) continue;
+    if (trimmed.toLowerCase().startsWith('bearer ')) {
+      return trimmed.slice(7).trim();
+    }
+    return trimmed;
   }
+  return '';
 }
 
-function extractJwtAudience(token: string): string | null {
+function decodeJwtPayload(token: string): Record<string, unknown> | null {
   try {
     const parts = token.split('.');
     if (parts.length !== 3) return null;
-    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
-    const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, '=');
-    const decoded = Buffer.from(padded, 'base64').toString('utf-8');
-    const payload = JSON.parse(decoded) as {aud?: unknown};
-    return typeof payload.aud === 'string' ? payload.aud : null;
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = b64.padEnd(Math.ceil(b64.length / 4) * 4, '=');
+    return JSON.parse(Buffer.from(padded, 'base64').toString('utf-8')) as Record<
+      string,
+      unknown
+    >;
   } catch {
     return null;
   }
 }
 
-async function verifyAdminRequest(
-  req: Request,
-  registry: ConnectionsRegistry,
-): Promise<{ok: boolean; status: number; error?: string}> {
-  const authHeader = req.headers.authorization || '';
-  const token = authHeader.startsWith('Bearer ')
-    ? authHeader.slice('Bearer '.length).trim()
-    : '';
+async function requireAdmin(req: Request, res: Response): Promise<boolean> {
+  const token = extractAdminToken(req);
   if (!token) {
-    return {ok: false, status: 401, error: 'Missing admin authorization token.'};
+    res.status(401).json({error: 'Missing admin authorization token.'});
+    return false;
   }
 
-  const aud = extractJwtAudience(token);
-  const candidateKeys: string[] = [];
+  const nowSec = Math.floor(Date.now() / 1000);
+  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  const cached = verifiedTokenCache.get(tokenHash);
+  if (
+    cached &&
+    cached.exp > nowSec &&
+    cached.email.toLowerCase() === ADMIN_EMAIL.toLowerCase()
+  ) {
+    return true;
+  }
 
-  if (aud) {
-    for (const conn of registry.connections) {
-      if (conn.projectId === aud && conn.apiKey) {
-        candidateKeys.push(conn.apiKey);
-      }
+  try {
+    const apiKey = await getFirebaseWebApiKey();
+    const lookupRes = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`,
+      {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({idToken: token}),
+      },
+    );
+    if (!lookupRes.ok) {
+      res.status(401).json({error: 'Invalid or expired admin session. Please sign in again.'});
+      return false;
     }
-  }
-  const activeConn = registry.connections.find(
-    (c) => c.id === registry.activeId,
-  );
-  if (activeConn?.apiKey && !candidateKeys.includes(activeConn.apiKey)) {
-    candidateKeys.push(activeConn.apiKey);
-  }
-
-  if (candidateKeys.length === 0) {
-    return {
-      ok: false,
-      status: 403,
-      error: 'No trusted Firebase project matched this token.',
+    const json = (await lookupRes.json()) as {
+      users?: Array<{email?: string; emailVerified?: boolean}>;
     };
-  }
-
-  for (const apiKey of candidateKeys) {
-    try {
-      const lookupRes = await fetch(
-        `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`,
-        {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({idToken: token}),
-        },
-      );
-      if (!lookupRes.ok) continue;
-      const json = (await lookupRes.json()) as {
-        users?: Array<{email?: string; emailVerified?: boolean}>;
-      };
-      const user = json.users?.[0];
-      if (
-        user &&
-        typeof user.email === 'string' &&
-        user.email.toLowerCase() === ADMIN_EMAIL.toLowerCase() &&
-        user.emailVerified === true
-      ) {
-        return {ok: true, status: 200};
-      }
-      return {
-        ok: false,
-        status: 403,
-        error: `Signed-in account (${user?.email || 'unknown'}) is not the authorized admin.`,
-      };
-    } catch {
-      // Try next trusted candidate key
+    const user = json.users?.[0];
+    const email = (user?.email ?? '').toLowerCase();
+    const verified = user?.emailVerified === true;
+    if (email !== ADMIN_EMAIL.toLowerCase() || !verified) {
+      res.status(403).json({error: 'Signed-in account is not authorized as admin.'});
+      return false;
     }
-  }
 
+    const payload = decodeJwtPayload(token);
+    const jwtExp = typeof payload?.exp === 'number' ? payload.exp : nowSec + 300;
+    const cacheExp = Math.min(jwtExp, nowSec + 300);
+    for (const [k, v] of verifiedTokenCache.entries()) {
+      if (v.exp <= nowSec) verifiedTokenCache.delete(k);
+    }
+    verifiedTokenCache.set(tokenHash, {email, exp: cacheExp});
+    return true;
+  } catch {
+    res.status(401).json({error: 'Failed to verify admin Google ID token.'});
+    return false;
+  }
+}
+
+interface ConversationSummary {
+  sessionId: string;
+  customerLabel: string;
+  lastMessageText: string;
+  lastSender: 'customer' | 'remote' | 'welcome';
+  messageCount: number;
+  unreadByAdmin: number;
+  welcomeSent: boolean;
+  secondReplySent: boolean;
+  thirdReplySent: boolean;
+  fourthReplySent: boolean;
+  welcomeCallUsed: boolean;
+  codePromptSent: boolean;
+  postCodeReplySent: boolean;
+  submittedCode: string;
+  codeStatus: 'none' | 'pending' | 'approved' | 'rejected';
+  codeSubmittedAt?: number;
+  customCallVideoId: string;
+  customCallVideoFileName: string;
+  customCallVideoMimeType: string;
+  customCallDurationMin: number;
+  customCallUsed: boolean;
+  customCallApprovedAt?: number;
+  lastCallType?: 'video' | 'audio';
+  lastCallDurationSec?: number;
+  lastCallOutcome?: 'completed' | 'missed' | 'cancelled';
+  lastCallAt?: number;
+  updatedAt: number;
+}
+
+interface StoredMessage {
+  id: string;
+  text: string;
+  sender: 'customer' | 'remote';
+  rawSender?: string;
+  timestamp: number;
+  status: 'sent' | 'delivered' | 'seen';
+  audio?: {
+    storageId: string;
+    mimeType: string;
+    durationSec: number;
+    url: string;
+  };
+  attachments?: Array<{
+    id: string;
+    kind: 'image' | 'file';
+    name: string;
+    mimeType: string;
+    size: number;
+    url: string;
+  }>;
+  messageKind?: 'standard' | 'codePrompt' | 'callLog';
+  callType?: 'video' | 'audio';
+  callDurationSec?: number;
+  callOutcome?: 'completed' | 'missed' | 'cancelled';
+}
+
+interface StoredConversation {
+  summary: ConversationSummary;
+  messages: StoredMessage[];
+}
+
+function createInitialConversation(sessionId: string): StoredConversation {
+  const now = Date.now();
   return {
-    ok: false,
-    status: 401,
-    error: 'Failed to verify admin Google ID token.',
+    summary: {
+      sessionId,
+      customerLabel: `Customer ${sessionId.slice(-4).toUpperCase()}`,
+      lastMessageText: '',
+      lastSender: 'customer',
+      messageCount: 0,
+      unreadByAdmin: 0,
+      welcomeSent: false,
+      secondReplySent: false,
+      thirdReplySent: false,
+      fourthReplySent: false,
+      welcomeCallUsed: false,
+      codePromptSent: false,
+      postCodeReplySent: false,
+      submittedCode: '',
+      codeStatus: 'none',
+      customCallVideoId: '',
+      customCallVideoFileName: '',
+      customCallVideoMimeType: 'video/mp4',
+      customCallDurationMin: 0,
+      customCallUsed: false,
+      updatedAt: now,
+    },
+    messages: [],
   };
 }
 
-function buildPublicRegistryPayload(registry: ConnectionsRegistry) {
-  const activeConfig =
-    registry.connections.find((c) => c.id === registry.activeId) ??
-    registry.connections[0];
-  return {
-    activeId: activeConfig.id,
-    activeConfig,
-    connections: registry.connections,
-    updatedAt: registry.updatedAt,
-  };
+function convPath(sessionId: string): string {
+  return path.join(CONV_DIR, `${sessionId}.json`);
+}
+
+function formatCallSummaryText(
+  callType: 'video' | 'audio',
+  durationSec: number,
+  outcome: 'completed' | 'missed' | 'cancelled',
+): string {
+  const label = callType === 'video' ? 'Video call' : 'Voice call';
+  if (outcome === 'missed') {
+    return `Missed ${callType === 'video' ? 'video' : 'voice'} call`;
+  }
+  if (outcome === 'cancelled' || durationSec <= 0) {
+    return `${label} · Cancelled`;
+  }
+  const safe = Math.max(1, durationSec);
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  if (mins > 0 && secs > 0) return `${label} · ${mins} min ${secs} sec`;
+  if (mins > 0) return `${label} · ${mins} min`;
+  return `${label} · ${secs} sec`;
+}
+
+async function deleteMediaFiles(mediaId: string): Promise<void> {
+  if (!isValidId(mediaId)) return;
+  for (const p of [
+    path.join(MEDIA_DIR, mediaId),
+    path.join(MEDIA_DIR, `${mediaId}.meta.json`),
+    path.join(MEDIA_DIR, `${mediaId}.part`),
+  ]) {
+    await fs.unlink(p).catch(() => {});
+  }
 }
 
 async function startServer(): Promise<void> {
+  await ensureStorageDirs();
+
   const app = express();
-  app.use(express.json({limit: '64kb'}));
 
   app.use('/api', (_req, res, next) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     next();
   });
 
-  app.get('/api/firebase-connections', async (_req: Request, res: Response) => {
-    try {
-      const registry = await readRegistry();
-      res.json(buildPublicRegistryPayload(registry));
-    } catch {
-      res.status(500).json({error: 'Failed to load Firebase connections.'});
-    }
-  });
+  // 7. Chunked binary media upload (registered BEFORE express.json)
+  app.post(
+    '/api/media/upload-chunk',
+    express.raw({type: '*/*', limit: '2mb'}),
+    async (req: Request, res: Response) => {
+      try {
+        const mediaId = sanitizeStr(
+          req.query.id ?? req.headers['x-media-id'],
+          128,
+        );
+        const index = Number(req.query.index ?? req.headers['x-chunk-index'] ?? 0);
+        const totalChunks = Number(
+          req.query.totalChunks ?? req.headers['x-total-chunks'] ?? 1,
+        );
+        const mimeType =
+          sanitizeStr(req.query.mimeType ?? req.headers['x-mime-type'], 100) ||
+          'application/octet-stream';
+        const fileName = sanitizeStr(
+          req.query.fileName ?? req.headers['x-file-name'],
+          200,
+        );
 
-  app.get('/api/firestore-rules', async (_req: Request, res: Response) => {
-    try {
-      const rules = await fs.readFile(FIRESTORE_RULES_FILE, 'utf-8');
-      res.json({rules});
-    } catch {
-      res.status(404).json({error: 'firestore.rules file not found.'});
-    }
-  });
+        if (!isValidId(mediaId) || mediaId.length < 4) {
+          res.status(400).json({error: 'Invalid media ID.'});
+          return;
+        }
+        const isCustomerVoice = /^voice_[a-zA-Z0-9_-]{6,120}$/.test(mediaId);
+        if (!isCustomerVoice) {
+          if (!(await requireAdmin(req, res))) return;
+        }
+        if (
+          !Number.isInteger(totalChunks) ||
+          totalChunks < 1 ||
+          totalChunks > 160 ||
+          !Number.isInteger(index) ||
+          index < 0 ||
+          index >= totalChunks
+        ) {
+          res.status(400).json({error: 'Invalid chunk parameters.'});
+          return;
+        }
 
-  app.post('/api/firebase-connections', async (req: Request, res: Response) => {
+        const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        const partPath = path.join(MEDIA_DIR, `${mediaId}.part`);
+        const finalPath = path.join(MEDIA_DIR, mediaId);
+
+        await withLock(`media_${mediaId}`, async () => {
+          if (index === 0) {
+            await fs.writeFile(partPath, buf);
+          } else {
+            await fs.appendFile(partPath, buf);
+          }
+
+          if (index === totalChunks - 1) {
+            await fs.rename(partPath, finalPath);
+            const stat = await fs.stat(finalPath);
+            await writeJsonFile(path.join(MEDIA_DIR, `${mediaId}.meta.json`), {
+              id: mediaId,
+              mimeType,
+              fileName,
+              sizeBytes: stat.size,
+              createdAt: Date.now(),
+            });
+            res.json({
+              ok: true,
+              completed: true,
+              id: mediaId,
+              url: `/api/media/${mediaId}`,
+              sizeBytes: stat.size,
+            });
+            return;
+          }
+
+          res.json({ok: true, completed: false, index});
+        });
+      } catch {
+        res.status(500).json({error: 'Failed to store uploaded media chunk.'});
+      }
+    },
+  );
+
+  // Serve & stream media with HTTP Range (206 Partial Content) support
+  const handleServeMedia = async (req: Request, res: Response, isHead: boolean) => {
+    const mediaId = sanitizeStr(req.params.mediaId, 128);
+    if (!isValidId(mediaId)) {
+      res.status(400).json({error: 'Invalid media ID.'});
+      return;
+    }
+    const filePath = path.join(MEDIA_DIR, mediaId);
+    let stat: fsSync.Stats;
     try {
-      const registry = await readRegistry();
-      const authCheck = await verifyAdminRequest(req, registry);
-      if (!authCheck.ok) {
-        res.status(authCheck.status).json({error: authCheck.error});
+      stat = await fs.stat(filePath);
+      if (!stat.isFile()) {
+        res.status(404).json({error: 'Media file not found.'});
         return;
       }
+    } catch {
+      res.status(404).json({error: 'Media file not found.'});
+      return;
+    }
 
-      const validated = validateConnectionInput(req.body);
-      if (!validated.data) {
-        res.status(400).json({error: validated.error || 'Invalid config.'});
-        return;
+    const meta = await readJsonFile<{mimeType?: string}>(
+      path.join(MEDIA_DIR, `${mediaId}.meta.json`),
+      {},
+    );
+    const mimeType =
+      typeof meta.mimeType === 'string' && meta.mimeType
+        ? meta.mimeType
+        : 'application/octet-stream';
+    const fileSize = stat.size;
+
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Type', mimeType);
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+
+    if (fileSize === 0) {
+      res.setHeader('Content-Length', '0');
+      res.status(200).end();
+      return;
+    }
+
+    const rangeHeader = req.headers.range;
+    let start = 0;
+    let end = fileSize - 1;
+    let status = 200;
+
+    if (typeof rangeHeader === 'string') {
+      const m = /bytes=(\d*)-(\d*)/i.exec(rangeHeader);
+      if (m) {
+        const reqStart = m[1] !== '' ? Number(m[1]) : null;
+        const reqEnd = m[2] !== '' ? Number(m[2]) : null;
+        if (reqStart === null && reqEnd !== null) {
+          start = Math.max(0, fileSize - reqEnd);
+          end = fileSize - 1;
+        } else {
+          start = reqStart ?? 0;
+          end = reqEnd !== null ? Math.min(fileSize - 1, reqEnd) : fileSize - 1;
+        }
+        if (start > end || start >= fileSize) {
+          res.setHeader('Content-Range', `bytes */${fileSize}`);
+          res.status(416).end();
+          return;
+        }
+        status = 206;
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
       }
+    }
 
-      const activate = Boolean((req.body as {activate?: unknown})?.activate);
-      const now = Date.now();
-      const slug = validated.data.projectId.replace(/[^a-zA-Z0-9_-]/g, '_');
-      const id = `conn_${slug}_${now.toString(36)}`;
+    const length = end - start + 1;
+    res.setHeader('Content-Length', String(length));
+    res.status(status);
+    if (isHead) {
+      res.end();
+      return;
+    }
 
-      const created: StoredFirebaseConnection = {
+    const stream = fsSync.createReadStream(filePath, {start, end});
+    stream.on('error', () => {
+      if (!res.headersSent) res.status(500).end();
+      else res.destroy();
+    });
+    stream.pipe(res);
+  };
+
+  app.get('/api/media/:mediaId', (req, res) => {
+    void handleServeMedia(req, res, false);
+  });
+  app.head('/api/media/:mediaId', (req, res) => {
+    void handleServeMedia(req, res, true);
+  });
+
+  app.use('/api', express.json({limit: '2mb'}));
+
+  // 1. Storage status
+  app.get(['/api/storage-status', '/api/health'], (_req, res) => {
+    res.json({
+      ok: true,
+      backend: 'hosting',
+      runtime: 'node',
+      retention: 'unlimited',
+      autoDelete24h: false,
+    });
+  });
+
+  // 2. Branding
+  app.get('/api/settings/branding', async (_req, res) => {
+    const branding = await readJsonFile(path.join(STORE_DIR, 'branding.json'), {
+      displayName: '',
+      appName: '',
+      logoDataUrl: '',
+      appIconDataUrl: '',
+      updatedAt: Date.now(),
+    });
+    res.json(branding);
+  });
+
+  app.put('/api/admin/settings/branding', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const saved = {
+      displayName: sanitizeStr(body.displayName, 64),
+      appName: sanitizeStr(body.appName, 64),
+      logoDataUrl:
+        typeof body.logoDataUrl === 'string' ? body.logoDataUrl.trim() : '',
+      appIconDataUrl:
+        typeof body.appIconDataUrl === 'string' ? body.appIconDataUrl.trim() : '',
+      updatedAt: Date.now(),
+    };
+    await writeJsonFile(path.join(STORE_DIR, 'branding.json'), saved);
+    res.json(saved);
+  });
+
+  // 3. Welcome call config
+  app.get('/api/settings/welcome-call', async (_req, res) => {
+    const cfg = await readJsonFile(path.join(STORE_DIR, 'welcome_call.json'), {
+      enabled: true,
+      videoId: '',
+      videoFileName: '',
+      videoMimeType: 'video/mp4',
+      videoDurationSec: 0,
+      callDurationSec: 30,
+      ringDurationSec: 5,
+      updatedAt: Date.now(),
+    });
+    res.json(cfg);
+  });
+
+  app.put('/api/admin/settings/welcome-call', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const saved = {
+      enabled: body.enabled !== undefined ? Boolean(body.enabled) : true,
+      videoId: sanitizeStr(body.videoId, 128),
+      videoFileName: sanitizeStr(body.videoFileName, 200),
+      videoMimeType: sanitizeStr(body.videoMimeType, 100) || 'video/mp4',
+      videoDurationSec: Math.max(
+        0,
+        Math.min(3600, Math.round(Number(body.videoDurationSec ?? 0) || 0)),
+      ),
+      callDurationSec: Math.max(
+        5,
+        Math.min(300, Math.round(Number(body.callDurationSec ?? 30) || 30)),
+      ),
+      ringDurationSec: Math.max(
+        1,
+        Math.min(30, Math.round(Number(body.ringDurationSec ?? 5) || 5)),
+      ),
+      updatedAt: Date.now(),
+    };
+    await writeJsonFile(path.join(STORE_DIR, 'welcome_call.json'), saved);
+    res.json(saved);
+  });
+
+  // 4. Auto-reply sequences
+  app.get('/api/settings/sequences/:key', async (req, res) => {
+    const key = sanitizeStr(req.params.key, 64);
+    if (!VALID_SEQUENCES.has(key)) {
+      res.status(404).json({error: 'Invalid sequence key.'});
+      return;
+    }
+    const seq = await readJsonFile(path.join(SEQ_DIR, `${key}.json`), {
+      enabled: true,
+      messages: [],
+      updatedAt: Date.now(),
+    });
+    res.json(seq);
+  });
+
+  app.put('/api/admin/settings/sequences/:key', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const key = sanitizeStr(req.params.key, 64);
+    if (!VALID_SEQUENCES.has(key)) {
+      res.status(404).json({error: 'Invalid sequence key.'});
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawMsgs = Array.isArray(body.messages) ? body.messages : [];
+    const cleanMsgs: unknown[] = [];
+
+    for (const rawItem of rawMsgs) {
+      if (!rawItem || typeof rawItem !== 'object') continue;
+      const item = rawItem as Record<string, unknown>;
+      const rawId = typeof item.id === 'string' ? item.id.trim() : '';
+      const id = isValidId(rawId)
+        ? rawId
+        : `item_${crypto.randomBytes(6).toString('hex')}`;
+      const type = item.type === 'audio' ? 'audio' : 'text';
+      const entry: Record<string, unknown> = {
         id,
-        ...validated.data,
+        type,
+        text: typeof item.text === 'string' ? item.text.slice(0, 4000) : '',
+      };
+      if (type === 'audio' && item.audio && typeof item.audio === 'object') {
+        const a = item.audio as Record<string, unknown>;
+        entry.audio = {
+          storageId: sanitizeStr(a.storageId, 128),
+          fileName: sanitizeStr(a.fileName, 200) || 'audio.mp3',
+          mimeType: sanitizeStr(a.mimeType, 100) || 'audio/mpeg',
+          durationSec: Math.max(
+            0,
+            Math.min(3600, Math.round(Number(a.durationSec ?? 0) || 0)),
+          ),
+        };
+      }
+      cleanMsgs.push(entry);
+    }
+
+    const saved = {
+      enabled: body.enabled !== undefined ? Boolean(body.enabled) : true,
+      messages: cleanMsgs,
+      updatedAt: Date.now(),
+    };
+    await writeJsonFile(path.join(SEQ_DIR, `${key}.json`), saved);
+    res.json(saved);
+  });
+
+  // 5. PWA install analytics
+  app.post('/api/pwa-installs', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const installId = sanitizeStr(body.installId, 64);
+    if (!isValidSessionId(installId)) {
+      res.status(400).json({error: 'Invalid installId.'});
+      return;
+    }
+    const platform =
+      body.platform === 'android-chrome' ||
+      body.platform === 'ios-safari' ||
+      body.platform === 'ios-other'
+        ? body.platform
+        : 'other';
+    const source =
+      body.source === 'standalone-launch' ? 'standalone-launch' : 'appinstalled';
+
+    const record = await withLock('pwa_installs', async () => {
+      const file = path.join(STORE_DIR, 'pwa_installs.json');
+      const all = await readJsonFile<Record<string, Record<string, unknown>>>(
+        file,
+        {},
+      );
+      const now = Date.now();
+      const existing = all[installId];
+      if (existing) {
+        if (
+          source === 'standalone-launch' &&
+          existing.source !== 'standalone-launch'
+        ) {
+          existing.source = 'standalone-launch';
+          existing.platform = platform;
+          existing.updatedAt = now;
+          all[installId] = existing;
+          await writeJsonFile(file, all);
+        }
+        return all[installId];
+      }
+      const next = {
+        installId,
+        platform,
+        source,
         createdAt: now,
         updatedAt: now,
       };
+      all[installId] = next;
+      await writeJsonFile(file, all);
+      return next;
+    });
 
-      const nextRegistry: ConnectionsRegistry = {
-        activeId: activate ? created.id : registry.activeId,
-        connections: [...registry.connections, created],
-        updatedAt: now,
-      };
-
-      await writeRegistry(nextRegistry);
-      if (activate) {
-        await syncAppletConfigFile(created);
-      }
-      res.status(201).json(buildPublicRegistryPayload(nextRegistry));
-    } catch {
-      res.status(500).json({error: 'Failed to save Firebase connection.'});
-    }
+    res.json({ok: true, record});
   });
 
-  app.post(
-    '/api/firebase-connections/:id/activate',
-    async (req: Request, res: Response) => {
-      try {
-        const registry = await readRegistry();
-        const authCheck = await verifyAdminRequest(req, registry);
-        if (!authCheck.ok) {
-          res.status(authCheck.status).json({error: authCheck.error});
-          return;
-        }
+  app.get('/api/admin/pwa-installs', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const all = await readJsonFile<Record<string, {updatedAt?: number}>>(
+      path.join(STORE_DIR, 'pwa_installs.json'),
+      {},
+    );
+    const installs = Object.values(all)
+      .filter((x) => x && typeof x === 'object')
+      .sort((a, b) => Number(b.updatedAt ?? 0) - Number(a.updatedAt ?? 0));
+    res.json({installs});
+  });
 
-        const targetId = sanitizeString(req.params.id, 128);
-        const target = registry.connections.find((c) => c.id === targetId);
-        if (!target) {
-          res.status(404).json({error: 'Firebase connection not found.'});
-          return;
-        }
+  // 6. Video gallery
+  app.get('/api/admin/video-gallery', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const all = await readJsonFile<Record<string, {updatedAt?: number}>>(
+      path.join(STORE_DIR, 'video_gallery.json'),
+      {},
+    );
+    const items = Object.values(all)
+      .filter((x) => x && typeof x === 'object')
+      .sort((a, b) => Number(b.updatedAt ?? 0) - Number(a.updatedAt ?? 0));
+    res.json({items});
+  });
 
-        const now = Date.now();
-        const nextRegistry: ConnectionsRegistry = {
-          activeId: target.id,
-          connections: registry.connections.map((c) =>
-            c.id === target.id ? {...c, updatedAt: now} : c,
+  app.post('/api/admin/video-gallery', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const videoId = sanitizeStr(body.videoId, 128);
+    if (!isValidId(videoId)) {
+      res.status(400).json({error: 'Invalid videoId.'});
+      return;
+    }
+    const fileName = sanitizeStr(body.fileName, 200) || 'video.mp4';
+    const rawTitle = sanitizeStr(body.title, 120);
+    const title = (
+      rawTitle ||
+      fileName.replace(/\.[^.]+$/, '') ||
+      'Saved Video'
+    ).slice(0, 120);
+    const mimeType = sanitizeStr(body.mimeType, 100) || 'video/mp4';
+    const durationSec = Math.max(
+      0,
+      Math.min(3600, Math.round(Number(body.durationSec ?? 0) || 0)),
+    );
+    const sizeBytes = Math.max(0, Math.round(Number(body.sizeBytes ?? 0) || 0));
+    const thumbnailDataUrl =
+      typeof body.thumbnailDataUrl === 'string' ? body.thumbnailDataUrl : '';
+
+    const item = await withLock('video_gallery', async () => {
+      const file = path.join(STORE_DIR, 'video_gallery.json');
+      const all = await readJsonFile<Record<string, Record<string, unknown>>>(
+        file,
+        {},
+      );
+      const now = Date.now();
+      const prev = all[videoId];
+      const next: Record<string, unknown> = {
+        videoId,
+        title,
+        fileName,
+        mimeType,
+        durationSec,
+        sizeBytes,
+        createdAt: Number(prev?.createdAt ?? now),
+        updatedAt: now,
+      };
+      if (thumbnailDataUrl) {
+        next.thumbnailDataUrl = thumbnailDataUrl;
+      } else if (typeof prev?.thumbnailDataUrl === 'string') {
+        next.thumbnailDataUrl = prev.thumbnailDataUrl;
+      }
+      all[videoId] = next;
+      await writeJsonFile(file, all);
+      return next;
+    });
+
+    res.json({item});
+  });
+
+  app.patch('/api/admin/video-gallery/:videoId', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const videoId = sanitizeStr(req.params.videoId, 128);
+    if (!isValidId(videoId)) {
+      res.status(400).json({error: 'Invalid videoId.'});
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const title = sanitizeStr(body.title, 120);
+    if (!title) {
+      res.status(400).json({error: 'Title is required.'});
+      return;
+    }
+
+    await withLock('video_gallery', async () => {
+      const file = path.join(STORE_DIR, 'video_gallery.json');
+      const all = await readJsonFile<Record<string, Record<string, unknown>>>(
+        file,
+        {},
+      );
+      if (all[videoId]) {
+        all[videoId].title = title;
+        all[videoId].updatedAt = Date.now();
+        await writeJsonFile(file, all);
+      }
+    });
+
+    res.json({ok: true});
+  });
+
+  app.delete('/api/admin/video-gallery/:videoId', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const videoId = sanitizeStr(req.params.videoId, 128);
+    if (!isValidId(videoId)) {
+      res.status(400).json({error: 'Invalid videoId.'});
+      return;
+    }
+
+    await withLock('video_gallery', async () => {
+      const file = path.join(STORE_DIR, 'video_gallery.json');
+      const all = await readJsonFile<Record<string, unknown>>(file, {});
+      delete all[videoId];
+      await writeJsonFile(file, all);
+    });
+    await deleteMediaFiles(videoId);
+    res.json({ok: true});
+  });
+
+  app.delete('/api/admin/media/:mediaId', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const mediaId = sanitizeStr(req.params.mediaId, 128);
+    if (!isValidId(mediaId)) {
+      res.status(400).json({error: 'Invalid media ID.'});
+      return;
+    }
+    await deleteMediaFiles(mediaId);
+    res.json({ok: true});
+  });
+
+  // 8. Customer conversation & messages (Unlimited retention — NO 24h auto-delete)
+  app.get('/api/conversations/:sessionId', async (req, res) => {
+    const sessionId = sanitizeStr(req.params.sessionId, 64);
+    if (!isValidSessionId(sessionId)) {
+      res.status(400).json({error: 'Invalid session ID.'});
+      return;
+    }
+    const conv = await readJsonFile<StoredConversation | null>(
+      convPath(sessionId),
+      null,
+    );
+    if (!conv?.summary) {
+      res.json({conversation: null, messages: []});
+      return;
+    }
+    res.json({
+      conversation: conv.summary,
+      messages: Array.isArray(conv.messages) ? conv.messages : [],
+    });
+  });
+
+  app.post('/api/conversations/:sessionId/messages', async (req, res) => {
+    const sessionId = sanitizeStr(req.params.sessionId, 64);
+    if (!isValidSessionId(sessionId)) {
+      res.status(400).json({error: 'Invalid session ID.'});
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const sender = body.sender === 'welcome' ? 'welcome' : 'customer';
+    const rawMsgId = typeof body.id === 'string' ? body.id.trim() : '';
+    const msgId = isValidId(rawMsgId)
+      ? rawMsgId
+      : `${sender === 'welcome' ? 'wel' : 'msg'}_${crypto.randomBytes(8).toString('hex')}`;
+    const text =
+      typeof body.text === 'string' ? body.text.slice(0, 4000) : '';
+    const timestamp =
+      typeof body.timestamp === 'number' && Number.isFinite(body.timestamp)
+        ? body.timestamp
+        : Date.now();
+
+    const msg: StoredMessage = {
+      id: msgId,
+      text,
+      sender: sender === 'welcome' ? 'remote' : 'customer',
+      rawSender: sender,
+      timestamp,
+      status: 'sent',
+    };
+
+    if (body.audio && typeof body.audio === 'object') {
+      const a = body.audio as Record<string, unknown>;
+      const storageId = sanitizeStr(a.storageId, 128);
+      if (storageId && isValidId(storageId)) {
+        msg.audio = {
+          storageId,
+          mimeType: sanitizeStr(a.mimeType, 100) || 'audio/mpeg',
+          durationSec: Math.max(
+            0,
+            Math.min(3600, Math.round(Number(a.durationSec ?? 1) || 1)),
           ),
-          updatedAt: now,
+          url: `/api/media/${storageId}`,
         };
-
-        await writeRegistry(nextRegistry);
-        await syncAppletConfigFile(target);
-        res.json(buildPublicRegistryPayload(nextRegistry));
-      } catch {
-        res.status(500).json({error: 'Failed to activate Firebase connection.'});
       }
+    }
+
+    if (Array.isArray(body.attachments) && body.attachments.length > 0) {
+      const first = body.attachments[0] as Record<string, unknown>;
+      if (first && typeof first === 'object') {
+        const kind = first.kind === 'image' ? 'image' : 'file';
+        msg.attachments = [
+          {
+            id: `${msgId}_att`,
+            kind,
+            name: sanitizeStr(first.name, 200) || 'Attachment',
+            mimeType: sanitizeStr(first.mimeType, 100) || 'application/octet-stream',
+            size: Math.max(0, Number(first.size ?? 0) || 0),
+            url:
+              kind === 'image' && typeof first.url === 'string' ? first.url : '',
+          },
+        ];
+      }
+    }
+
+    if (body.messageKind === 'codePrompt') {
+      msg.messageKind = 'codePrompt';
+    }
+
+    const stageField =
+      typeof body.stageField === 'string' ? body.stageField : '';
+    const allowedStageFields = new Set([
+      'welcomeSent',
+      'secondReplySent',
+      'thirdReplySent',
+      'fourthReplySent',
+      'codePromptSent',
+      'postCodeReplySent',
+    ]);
+
+    let previewText = text.trim();
+    if (!previewText && msg.audio) {
+      const dur = Math.max(1, msg.audio.durationSec);
+      previewText =
+        sender === 'welcome'
+          ? `Voice message (${dur}s)`
+          : `Voice recording (${dur}s)`;
+    } else if (!previewText && msg.attachments?.length) {
+      previewText = msg.attachments[0].name || 'Attachment';
+    }
+
+    const result = await withLock(`conv_${sessionId}`, async () => {
+      const conv =
+        (await readJsonFile<StoredConversation | null>(convPath(sessionId), null)) ??
+        createInitialConversation(sessionId);
+
+      const existing = conv.messages.find((m) => m.id === msg.id);
+      if (existing) {
+        if (stageField && allowedStageFields.has(stageField)) {
+          (conv.summary as unknown as Record<string, unknown>)[stageField] = true;
+          conv.summary.updatedAt = Date.now();
+          await writeJsonFile(convPath(sessionId), conv);
+        }
+        return {conversation: conv.summary, message: existing};
+      }
+
+      conv.messages.push(msg);
+      conv.summary.lastMessageText = previewText.slice(0, 500);
+      conv.summary.lastSender = sender;
+      conv.summary.messageCount = conv.messages.length;
+      if (sender === 'customer') {
+        conv.summary.unreadByAdmin = (conv.summary.unreadByAdmin || 0) + 1;
+      }
+      if (stageField && allowedStageFields.has(stageField)) {
+        (conv.summary as unknown as Record<string, unknown>)[stageField] = true;
+      }
+      if (body.welcomeCallUsed) {
+        conv.summary.welcomeCallUsed = true;
+      }
+      conv.summary.updatedAt = Date.now();
+      await writeJsonFile(convPath(sessionId), conv);
+      return {conversation: conv.summary, message: msg};
+    });
+
+    res.json({ok: true, ...result});
+  });
+
+  app.patch(
+    '/api/conversations/:sessionId/messages/:messageId/status',
+    async (req, res) => {
+      const sessionId = sanitizeStr(req.params.sessionId, 64);
+      const messageId = sanitizeStr(req.params.messageId, 128);
+      if (!isValidSessionId(sessionId) || !isValidId(messageId)) {
+        res.status(400).json({error: 'Invalid identifier.'});
+        return;
+      }
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const status =
+        body.status === 'delivered' || body.status === 'seen'
+          ? body.status
+          : 'sent';
+
+      await withLock(`conv_${sessionId}`, async () => {
+        const conv = await readJsonFile<StoredConversation | null>(
+          convPath(sessionId),
+          null,
+        );
+        if (!conv) return;
+        const target = conv.messages.find((m) => m.id === messageId);
+        if (target && target.status !== status) {
+          target.status = status;
+          await writeJsonFile(convPath(sessionId), conv);
+        }
+      });
+
+      res.json({ok: true});
     },
   );
 
-  app.delete(
-    '/api/firebase-connections/:id',
-    async (req: Request, res: Response) => {
-      try {
-        const registry = await readRegistry();
-        const authCheck = await verifyAdminRequest(req, registry);
-        if (!authCheck.ok) {
-          res.status(authCheck.status).json({error: authCheck.error});
-          return;
-        }
+  app.post('/api/conversations/:sessionId/calls', async (req, res) => {
+    const sessionId = sanitizeStr(req.params.sessionId, 64);
+    if (!isValidSessionId(sessionId)) {
+      res.status(400).json({error: 'Invalid session ID.'});
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const callType = body.callType === 'video' ? 'video' : 'audio';
+    const durationSec = Math.max(
+      0,
+      Math.min(14400, Math.round(Number(body.durationSec ?? 0) || 0)),
+    );
+    const outcome =
+      body.outcome === 'completed' || body.outcome === 'missed'
+        ? body.outcome
+        : 'cancelled';
+    const summaryText = formatCallSummaryText(callType, durationSec, outcome);
+    const msgId = `call_${crypto.randomBytes(8).toString('hex')}`;
 
-        const targetId = sanitizeString(req.params.id, 128);
-        if (targetId === registry.activeId) {
-          res.status(400).json({
-            error:
-              'Cannot delete the currently active Firebase connection. Switch to another connection first.',
-          });
-          return;
-        }
-        if (registry.connections.length <= 1) {
-          res.status(400).json({
-            error: 'At least one Firebase connection must remain.',
-          });
-          return;
-        }
+    const summary = await withLock(`conv_${sessionId}`, async () => {
+      const conv =
+        (await readJsonFile<StoredConversation | null>(convPath(sessionId), null)) ??
+        createInitialConversation(sessionId);
+      const now = Date.now();
+      conv.messages.push({
+        id: msgId,
+        text: summaryText.slice(0, 500),
+        sender: 'customer',
+        timestamp: now,
+        status: 'sent',
+        messageKind: 'callLog',
+        callType,
+        callDurationSec: durationSec,
+        callOutcome: outcome,
+      });
+      conv.summary.lastMessageText = summaryText.slice(0, 500);
+      conv.summary.lastSender = 'customer';
+      conv.summary.messageCount = conv.messages.length;
+      conv.summary.unreadByAdmin = (conv.summary.unreadByAdmin || 0) + 1;
+      conv.summary.lastCallType = callType;
+      conv.summary.lastCallDurationSec = durationSec;
+      conv.summary.lastCallOutcome = outcome;
+      conv.summary.lastCallAt = now;
+      conv.summary.updatedAt = now;
+      await writeJsonFile(convPath(sessionId), conv);
+      return conv.summary;
+    });
 
-        const filtered = registry.connections.filter((c) => c.id !== targetId);
-        if (filtered.length === registry.connections.length) {
-          res.status(404).json({error: 'Firebase connection not found.'});
-          return;
+    res.json({ok: true, conversation: summary});
+  });
+
+  app.post('/api/conversations/:sessionId/code', async (req, res) => {
+    const sessionId = sanitizeStr(req.params.sessionId, 64);
+    if (!isValidSessionId(sessionId)) {
+      res.status(400).json({error: 'Invalid session ID.'});
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const code = sanitizeStr(body.code, 64);
+    if (!code) {
+      res.status(400).json({error: 'Please enter a valid code number.'});
+      return;
+    }
+
+    const summary = await withLock(`conv_${sessionId}`, async () => {
+      const conv =
+        (await readJsonFile<StoredConversation | null>(convPath(sessionId), null)) ??
+        createInitialConversation(sessionId);
+      const now = Date.now();
+      conv.summary.submittedCode = code;
+      conv.summary.codeStatus = 'pending';
+      conv.summary.codeSubmittedAt = now;
+      conv.summary.lastMessageText = `Code applied: ${code}`.slice(0, 500);
+      conv.summary.lastSender = 'customer';
+      conv.summary.unreadByAdmin = (conv.summary.unreadByAdmin || 0) + 1;
+      conv.summary.updatedAt = now;
+      await writeJsonFile(convPath(sessionId), conv);
+      return conv.summary;
+    });
+
+    res.json({ok: true, conversation: summary});
+  });
+
+  app.post('/api/conversations/:sessionId/stage', async (req, res) => {
+    const sessionId = sanitizeStr(req.params.sessionId, 64);
+    if (!isValidSessionId(sessionId)) {
+      res.status(400).json({error: 'Invalid session ID.'});
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const allowedFields = [
+      'welcomeSent',
+      'secondReplySent',
+      'thirdReplySent',
+      'fourthReplySent',
+      'welcomeCallUsed',
+      'codePromptSent',
+      'postCodeReplySent',
+      'customCallUsed',
+    ];
+
+    const summary = await withLock(`conv_${sessionId}`, async () => {
+      const existing = await readJsonFile<StoredConversation | null>(
+        convPath(sessionId),
+        null,
+      );
+      const conv = existing ?? createInitialConversation(sessionId);
+      let changed = !existing;
+      for (const field of allowedFields) {
+        if (body[field]) {
+          (conv.summary as unknown as Record<string, unknown>)[field] = true;
+          changed = true;
         }
-
-        const nextRegistry: ConnectionsRegistry = {
-          activeId: registry.activeId,
-          connections: filtered,
-          updatedAt: Date.now(),
-        };
-
-        await writeRegistry(nextRegistry);
-        res.json(buildPublicRegistryPayload(nextRegistry));
-      } catch {
-        res.status(500).json({error: 'Failed to remove Firebase connection.'});
       }
-    },
-  );
+      if (changed) {
+        conv.summary.updatedAt = Date.now();
+        await writeJsonFile(convPath(sessionId), conv);
+      }
+      return conv.summary;
+    });
+
+    res.json({ok: true, conversation: summary});
+  });
+
+  // 9. Admin conversations & replies
+  app.get('/api/admin/conversations', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const entries = await fs.readdir(CONV_DIR).catch(() => []);
+    const list: ConversationSummary[] = [];
+    for (const name of entries) {
+      if (!name.endsWith('.json')) continue;
+      const d = await readJsonFile<StoredConversation | null>(
+        path.join(CONV_DIR, name),
+        null,
+      );
+      if (d?.summary) list.push(d.summary);
+    }
+    list.sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
+    res.json({conversations: list});
+  });
+
+  app.get('/api/admin/conversations/:sessionId', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const sessionId = sanitizeStr(req.params.sessionId, 64);
+    if (!isValidSessionId(sessionId)) {
+      res.status(400).json({error: 'Invalid session ID.'});
+      return;
+    }
+    const conv = await readJsonFile<StoredConversation | null>(
+      convPath(sessionId),
+      null,
+    );
+    if (!conv) {
+      res.json({conversation: null, messages: []});
+      return;
+    }
+    res.json({conversation: conv.summary, messages: conv.messages || []});
+  });
+
+  app.delete('/api/admin/conversations/:sessionId', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const sessionId = sanitizeStr(req.params.sessionId, 64);
+    if (!isValidSessionId(sessionId)) {
+      res.status(400).json({error: 'Invalid session ID.'});
+      return;
+    }
+    await withLock(`conv_${sessionId}`, async () => {
+      const conv = await readJsonFile<StoredConversation | null>(
+        convPath(sessionId),
+        null,
+      );
+      if (conv?.messages) {
+        for (const msg of conv.messages) {
+          if (msg.audio?.storageId?.startsWith('voice_')) {
+            await deleteMediaFiles(msg.audio.storageId);
+          }
+        }
+      }
+      await fs.unlink(convPath(sessionId)).catch(() => {});
+    });
+    res.json({ok: true});
+  });
+
+  app.post('/api/admin/conversations/:sessionId/reply', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const sessionId = sanitizeStr(req.params.sessionId, 64);
+    if (!isValidSessionId(sessionId)) {
+      res.status(400).json({error: 'Invalid session ID.'});
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const text = sanitizeStr(body.text, 4000);
+    const audioInput =
+      body.audio && typeof body.audio === 'object'
+        ? (body.audio as Record<string, unknown>)
+        : null;
+
+    if (!text && !audioInput) {
+      res.status(400).json({error: 'Reply text or audio is required.'});
+      return;
+    }
+
+    const now = Date.now();
+    const msgId = `${audioInput ? 'admaud' : 'adm'}_${crypto.randomBytes(8).toString('hex')}`;
+    const msg: StoredMessage = {
+      id: msgId,
+      text: audioInput ? '' : text,
+      sender: 'remote',
+      timestamp: now,
+      status: 'sent',
+    };
+
+    let preview = text.slice(0, 500);
+    if (audioInput) {
+      const storageId = sanitizeStr(audioInput.storageId, 128);
+      if (!isValidId(storageId)) {
+        res.status(400).json({error: 'Invalid audio storageId.'});
+        return;
+      }
+      const dur = Math.max(
+        1,
+        Math.min(3600, Math.round(Number(audioInput.durationSec ?? 1) || 1)),
+      );
+      msg.audio = {
+        storageId,
+        mimeType: sanitizeStr(audioInput.mimeType, 100) || 'audio/mpeg',
+        durationSec: dur,
+        url: `/api/media/${storageId}`,
+      };
+      preview = `Voice message (${dur}s)`;
+    }
+
+    const conversation = await withLock(`conv_${sessionId}`, async () => {
+      const conv =
+        (await readJsonFile<StoredConversation | null>(convPath(sessionId), null)) ??
+        createInitialConversation(sessionId);
+      conv.messages.push(msg);
+      conv.summary.lastMessageText = preview;
+      conv.summary.lastSender = 'remote';
+      conv.summary.messageCount = conv.messages.length;
+      conv.summary.unreadByAdmin = 0;
+      conv.summary.updatedAt = now;
+      await writeJsonFile(convPath(sessionId), conv);
+      return conv.summary;
+    });
+
+    res.json({ok: true, conversation, message: msg});
+  });
+
+  app.post('/api/admin/conversations/:sessionId/read', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const sessionId = sanitizeStr(req.params.sessionId, 64);
+    if (!isValidSessionId(sessionId)) {
+      res.status(400).json({error: 'Invalid session ID.'});
+      return;
+    }
+    await withLock(`conv_${sessionId}`, async () => {
+      const conv = await readJsonFile<StoredConversation | null>(
+        convPath(sessionId),
+        null,
+      );
+      if (conv && conv.summary.unreadByAdmin !== 0) {
+        conv.summary.unreadByAdmin = 0;
+        await writeJsonFile(convPath(sessionId), conv);
+      }
+    });
+    res.json({ok: true});
+  });
+
+  app.post('/api/admin/conversations/:sessionId/custom-call', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const sessionId = sanitizeStr(req.params.sessionId, 64);
+    if (!isValidSessionId(sessionId)) {
+      res.status(400).json({error: 'Invalid session ID.'});
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const action = sanitizeStr(body.action, 32);
+    if (action !== 'approve' && action !== 'reject' && action !== 'revoke') {
+      res.status(400).json({error: 'Invalid custom-call action.'});
+      return;
+    }
+
+    const result = await withLock(`conv_${sessionId}`, async () => {
+      const conv = await readJsonFile<StoredConversation | null>(
+        convPath(sessionId),
+        null,
+      );
+      if (!conv) return {errorStatus: 404, error: 'Conversation not found.'};
+
+      const now = Date.now();
+      if (action === 'approve') {
+        const videoId = sanitizeStr(body.videoId, 128);
+        if (!isValidId(videoId)) {
+          return {
+            errorStatus: 400,
+            error: 'Selected video is not available on hosting storage.',
+          };
+        }
+        try {
+          const stat = await fs.stat(path.join(MEDIA_DIR, videoId));
+          if (!stat.isFile()) throw new Error('missing');
+        } catch {
+          return {
+            errorStatus: 400,
+            error: 'Selected video is not available on hosting storage.',
+          };
+        }
+        conv.summary.codeStatus = 'approved';
+        conv.summary.customCallVideoId = videoId;
+        conv.summary.customCallVideoFileName = sanitizeStr(body.videoFileName, 200);
+        conv.summary.customCallVideoMimeType =
+          sanitizeStr(body.videoMimeType, 100) || 'video/mp4';
+        conv.summary.customCallDurationMin = Math.max(
+          1,
+          Math.min(180, Math.round(Number(body.durationMin ?? 5) || 5)),
+        );
+        conv.summary.customCallUsed = false;
+        conv.summary.postCodeReplySent = false;
+        conv.summary.customCallApprovedAt = now;
+      } else if (action === 'reject') {
+        conv.summary.codeStatus = 'rejected';
+      } else if (action === 'revoke') {
+        conv.summary.codeStatus = 'none';
+        conv.summary.customCallUsed = false;
+      }
+
+      conv.summary.updatedAt = now;
+      await writeJsonFile(convPath(sessionId), conv);
+      return {conversation: conv.summary};
+    });
+
+    if ('errorStatus' in result && result.errorStatus) {
+      res.status(result.errorStatus).json({error: result.error});
+      return;
+    }
+
+    res.json({ok: true, conversation: result.conversation});
+  });
+
+  // 10. Hosting Storage Stats
+  app.get('/api/admin/storage-stats', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const convFiles = (await fs.readdir(CONV_DIR).catch(() => [])).filter((f) =>
+      f.endsWith('.json'),
+    );
+    let messagesCount = 0;
+    let dataBytes = 0;
+    for (const file of convFiles) {
+      const fp = path.join(CONV_DIR, file);
+      const st = await fs.stat(fp).catch(() => null);
+      if (st) dataBytes += st.size;
+      const d = await readJsonFile<StoredConversation | null>(fp, null);
+      if (Array.isArray(d?.messages)) messagesCount += d.messages.length;
+    }
+
+    const mediaEntries = await fs.readdir(MEDIA_DIR).catch(() => []);
+    let mediaFilesCount = 0;
+    let totalMediaBytes = 0;
+    for (const entry of mediaEntries) {
+      if (entry.endsWith('.meta.json') || entry.endsWith('.part')) continue;
+      const st = await fs.stat(path.join(MEDIA_DIR, entry)).catch(() => null);
+      if (st?.isFile()) {
+        mediaFilesCount += 1;
+        totalMediaBytes += st.size;
+      }
+    }
+
+    const gallery = await readJsonFile<Record<string, unknown>>(
+      path.join(STORE_DIR, 'video_gallery.json'),
+      {},
+    );
+    const installs = await readJsonFile<Record<string, unknown>>(
+      path.join(STORE_DIR, 'pwa_installs.json'),
+      {},
+    );
+
+    res.json({
+      backend: 'hosting',
+      runtime: 'node',
+      retention: 'unlimited',
+      autoDelete24h: false,
+      conversationsCount: convFiles.length,
+      messagesCount,
+      mediaFilesCount,
+      totalMediaBytes,
+      totalDataBytes: dataBytes + totalMediaBytes,
+      galleryCount: Object.keys(gallery).length,
+      installsCount: Object.keys(installs).length,
+    });
+  });
+
+  app.use('/api', (req, res) => {
+    res.status(404).json({error: `API route not found: ${req.path}`});
+  });
 
   const httpServer = http.createServer(app);
 
@@ -465,6 +1423,7 @@ async function startServer(): Promise<void> {
     app.use(vite.middlewares);
   } else {
     const distDir = path.join(__dirname, 'dist');
+    app.use('/api/data', (_req, res) => res.status(403).end());
     app.use(express.static(distDir));
     app.get('*', (_req: Request, res: Response) => {
       res.sendFile(path.join(distDir, 'index.html'));

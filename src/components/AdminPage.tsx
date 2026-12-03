@@ -53,23 +53,7 @@ import {
   auth,
   googleProvider,
   isAdminUser,
-  isFirebaseConfigured,
 } from '../config/firebase';
-import {
-  activateFirebaseConnection,
-  addFirebaseConnection,
-  deleteFirebaseConnection,
-  fetchFirebaseConnections,
-  fetchFirestoreRulesText,
-  getBundledFirestoreRulesText,
-  loadCachedRegistry,
-  parseFirebaseConfigSnippet,
-  signInWithSavedFirebaseConnection,
-  testFirebaseConnection,
-  type ConnectionTestResult,
-  type FirebaseConnectionProfile,
-  type FirebaseConnectionsRegistry,
-} from '../services/firebaseConnections';
 import {
   captureVideoThumbnail,
   compressAppIconPngForFirestore,
@@ -88,9 +72,9 @@ import type {
   BrandProfile,
   ChatMessage,
   ConversationSummary,
+  HostingStorageStats,
   PwaInstallRecord,
   SequenceKey,
-  ServerCleanupReport,
   VideoGalleryItem,
   WelcomeCallConfig,
   WelcomeConfig,
@@ -160,54 +144,18 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   onClose,
 }) => {
   const [authUser, setAuthUser] = useState<User | null>(() => auth.currentUser);
-  const [fallbackAuthSession, setFallbackAuthSession] = useState<{
-    user: User;
-    idToken: string;
-    projectId: string;
-  } | null>(null);
   const [authReady, setAuthReady] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [isSigningIn, setIsSigningIn] = useState(false);
 
-  // Multi-Firebase Connections state
-  const [fbRegistry, setFbRegistry] = useState<FirebaseConnectionsRegistry>(() =>
-    loadCachedRegistry(),
-  );
-  const [fbTestResults, setFbTestResults] = useState<
-    Record<string, ConnectionTestResult>
-  >({});
-  const [testingConnId, setTestingConnId] = useState<string | null>(null);
-  const [switchingConnId, setSwitchingConnId] = useState<string | null>(null);
-  const [deletingConnId, setDeletingConnId] = useState<string | null>(null);
-  const [fbActionError, setFbActionError] = useState<string | null>(null);
-  const [fbActionSuccess, setFbActionSuccess] = useState<string | null>(null);
-  const [snippetInput, setSnippetInput] = useState('');
-  const [newConnLabel, setNewConnLabel] = useState('');
-  const [newConnProjectId, setNewConnProjectId] = useState('');
-  const [newConnDatabaseId, setNewConnDatabaseId] = useState('(default)');
-  const [newConnApiKey, setNewConnApiKey] = useState('');
-  const [newConnAuthDomain, setNewConnAuthDomain] = useState('');
-  const [newConnAppId, setNewConnAppId] = useState('');
-  const [newConnStorageBucket, setNewConnStorageBucket] = useState('');
-  const [newConnSenderId, setNewConnSenderId] = useState('');
-  const [newConnMeasurementId, setNewConnMeasurementId] = useState('');
-  const [newConnDraftTest, setNewConnDraftTest] =
-    useState<ConnectionTestResult | null>(null);
-  const [isTestingDraft, setIsTestingDraft] = useState(false);
-  const [isSavingNewConn, setIsSavingNewConn] = useState(false);
-  const [copiedHelperKey, setCopiedHelperKey] = useState<
-    'domain' | 'rules' | null
-  >(null);
-  const [showRulesPreview, setShowRulesPreview] = useState(false);
-  const [standbyAdminTokens, setStandbyAdminTokens] = useState<
-    Record<string, string>
-  >({});
-  const [cleanupReport, setCleanupReport] =
-    useState<ServerCleanupReport | null>(null);
-  const [isRunningCleanup, setIsRunningCleanup] = useState(false);
-  const [cleaningStandbyId, setCleaningStandbyId] = useState<string | null>(
+  // Hosting storage dashboard state
+  const [storageStats, setStorageStats] =
+    useState<HostingStorageStats | null>(null);
+  const [isLoadingStorageStats, setIsLoadingStorageStats] = useState(false);
+  const [storageStatsError, setStorageStatsError] = useState<string | null>(
     null,
   );
+  const [copiedHelperKey, setCopiedHelperKey] = useState<'domain' | null>(null);
 
   // Navigation & Drawer state
   const [activeSection, setActiveSection] = useState<AdminSection>('overview');
@@ -374,10 +322,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
 
   const threadBottomRef = useRef<HTMLDivElement | null>(null);
 
-  const effectiveAdminUser = authUser ?? fallbackAuthSession?.user ?? null;
-  const isAdmin =
-    isAdminUser(authUser) || isAdminUser(fallbackAuthSession?.user ?? null);
-  const firebaseReady = isFirebaseConfigured();
+  const isAdmin = isAdminUser(authUser);
 
   useEffect(() => {
     if (!brandDirty) {
@@ -418,18 +363,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       setAuthUser(user);
       setAuthReady(true);
     });
-    void fetchFirebaseConnections().then((registry) => {
-      setFbRegistry(registry);
-    });
     return () => unsub();
   }, []);
-
-  useEffect(() => {
-    if (!isAdmin) return;
-    void fetchFirebaseConnections().then((registry) => {
-      setFbRegistry(registry);
-    });
-  }, [isAdmin]);
 
   // Load conversations and saved auto-reply/video setups from Firebase
   useEffect(() => {
@@ -566,10 +501,30 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     }
   };
 
+  const loadHostingStorageStats = async () => {
+    setIsLoadingStorageStats(true);
+    setStorageStatsError(null);
+    try {
+      const stats = await getMessagingService().getHostingStorageStats();
+      setStorageStats(stats);
+    } catch (err) {
+      setStorageStatsError(
+        err instanceof Error
+          ? err.message
+          : 'Failed to load hosting server storage stats.',
+      );
+    } finally {
+      setIsLoadingStorageStats(false);
+    }
+  };
+
   useEffect(() => {
     if (!isAdmin) return;
     if (reloadNonce > 0) {
       void loadVideoGallery(true);
+      if (activeSection === 'firebase') {
+        void loadHostingStorageStats();
+      }
       return;
     }
     if (galleryLoadState === 'idle') {
@@ -577,6 +532,11 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isAdmin, reloadNonce]);
+
+  useEffect(() => {
+    if (!isAdmin || activeSection !== 'firebase') return;
+    void loadHostingStorageStats();
+  }, [isAdmin, activeSection]);
 
   // Subscribe to selected customer thread in real time
   useEffect(() => {
@@ -704,334 +664,12 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     }
   };
 
-  const getAdminIdToken = async (): Promise<string> => {
-    if (auth.currentUser && isAdminUser(auth.currentUser)) {
-      return auth.currentUser.getIdToken();
-    }
-    if (fallbackAuthSession?.idToken) {
-      return fallbackAuthSession.idToken;
-    }
-    throw new Error('Please sign in with your authorized admin Google account.');
-  };
-
-  const handleFallbackSignIn = async (profile: FirebaseConnectionProfile) => {
-    setAuthError(null);
-    setIsSigningIn(true);
-    try {
-      const session = await signInWithSavedFirebaseConnection(profile);
-      setFallbackAuthSession({
-        user: session.user,
-        idToken: session.idToken,
-        projectId: profile.projectId,
-      });
-      setStandbyAdminTokens((prev) => ({
-        ...prev,
-        [profile.projectId]: session.idToken,
-      }));
-      setActiveSection('firebase');
-    } catch (err) {
-      setAuthError(
-        err instanceof Error
-          ? err.message
-          : 'Fallback Google sign-in failed.',
-      );
-    } finally {
-      setIsSigningIn(false);
-    }
-  };
-
-  const buildCleanupAuthTokens = async (): Promise<Record<string, string>> => {
-    const tokens: Record<string, string> = {...standbyAdminTokens};
-    if (auth.currentUser && isAdminUser(auth.currentUser)) {
-      try {
-        tokens[activeFirebaseConfig.projectId] =
-          await auth.currentUser.getIdToken();
-      } catch {
-        // Ignore token fetch errors
-      }
-    }
-    if (fallbackAuthSession?.projectId && fallbackAuthSession?.idToken) {
-      tokens[fallbackAuthSession.projectId] = fallbackAuthSession.idToken;
-    }
-    return tokens;
-  };
-
-  const runMultiServerCleanup = async (
-    force: boolean,
-    extraTokens?: Record<string, string>,
-  ) => {
-    if (force) {
-      setIsRunningCleanup(true);
-      setFbActionError(null);
-    }
-    try {
-      const tokens = {
-        ...(await buildCleanupAuthTokens()),
-        ...(extraTokens ?? {}),
-      };
-      const report =
-        await getMessagingService().purgeExpiredConversationsAllServers({
-          force,
-          authTokensByProject: tokens,
-        });
-      setCleanupReport(report);
-      if (force) {
-        setFbActionSuccess(
-          `24-hour cleanup finished: ${report.totalDeletedConversations} expired conversations (${report.totalDeletedMessages} messages) deleted.`,
-        );
-      }
-    } catch (err) {
-      if (force) {
-        setFbActionError(
-          err instanceof Error
-            ? err.message
-            : 'Failed to clean expired conversations.',
-        );
-      }
-    } finally {
-      if (force) {
-        setIsRunningCleanup(false);
-      }
-    }
-  };
-
-  const handleVerifyAndCleanStandbyServer = async (
-    conn: FirebaseConnectionProfile,
-  ) => {
-    setCleaningStandbyId(conn.id);
-    setFbActionError(null);
-    setFbActionSuccess(null);
-    try {
-      const session = await signInWithSavedFirebaseConnection(conn);
-      setStandbyAdminTokens((prev) => ({
-        ...prev,
-        [conn.projectId]: session.idToken,
-      }));
-      await runMultiServerCleanup(true, {[conn.projectId]: session.idToken});
-    } catch (err) {
-      setFbActionError(
-        err instanceof Error
-          ? err.message
-          : `Could not verify admin access for ${conn.projectId}.`,
-      );
-    } finally {
-      setCleaningStandbyId(null);
-    }
-  };
-
-  useEffect(() => {
-    if (!isAdmin) return;
-    void runMultiServerCleanup(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isAdmin, fallbackAuthSession?.projectId]);
-
   const handleSignOut = async () => {
     await signOut(auth).catch(() => {});
-    setFallbackAuthSession(null);
-    setStandbyAdminTokens({});
     setConversations([]);
     setSelectedSessionId(null);
     setThreadMessages([]);
-  };
-
-  const handleParseConfigSnippet = (rawText: string) => {
-    setSnippetInput(rawText);
-    const parsed = parseFirebaseConfigSnippet(rawText);
-    if (parsed.projectId) {
-      setNewConnProjectId(parsed.projectId);
-      if (!newConnLabel.trim()) {
-        setNewConnLabel(parsed.label || `Firebase (${parsed.projectId})`);
-      }
-      if (!parsed.authDomain) {
-        setNewConnAuthDomain(`${parsed.projectId}.firebaseapp.com`);
-      }
-    }
-    if (parsed.label) setNewConnLabel(parsed.label);
-    if (parsed.apiKey) setNewConnApiKey(parsed.apiKey);
-    if (parsed.authDomain) setNewConnAuthDomain(parsed.authDomain);
-    if (parsed.appId) setNewConnAppId(parsed.appId);
-    if (parsed.firestoreDatabaseId) {
-      setNewConnDatabaseId(parsed.firestoreDatabaseId);
-    }
-    if (parsed.storageBucket) setNewConnStorageBucket(parsed.storageBucket);
-    if (parsed.messagingSenderId) setNewConnSenderId(parsed.messagingSenderId);
-    if (parsed.measurementId) setNewConnMeasurementId(parsed.measurementId);
-    setNewConnDraftTest(null);
-    setFbActionError(null);
-  };
-
-  const handleTestSavedConnection = async (
-    profile: FirebaseConnectionProfile,
-  ) => {
-    setTestingConnId(profile.id);
-    setFbActionError(null);
-    try {
-      const result = await testFirebaseConnection(profile);
-      setFbTestResults((prev) => ({...prev, [profile.id]: result}));
-    } finally {
-      setTestingConnId(null);
-    }
-  };
-
-  const handleActivateConnection = async (
-    profile: FirebaseConnectionProfile,
-  ) => {
-    setSwitchingConnId(profile.id);
-    setFbActionError(null);
-    setFbActionSuccess(null);
-    try {
-      const token = await getAdminIdToken();
-      const updated = await activateFirebaseConnection(
-        profile.id,
-        token,
-        profile,
-      );
-      setFbRegistry(updated);
-      setFbActionSuccess(
-        `Switched active Firebase to "${profile.projectId}". Reloading app...`,
-      );
-      window.setTimeout(() => {
-        window.location.reload();
-      }, 650);
-    } catch (err) {
-      setFbActionError(
-        err instanceof Error
-          ? err.message
-          : 'Failed to switch Firebase connection.',
-      );
-      setSwitchingConnId(null);
-    }
-  };
-
-  const handleDeleteSavedConnection = async (
-    profile: FirebaseConnectionProfile,
-  ) => {
-    setDeletingConnId(profile.id);
-    setFbActionError(null);
-    setFbActionSuccess(null);
-    try {
-      const token = await getAdminIdToken();
-      const updated = await deleteFirebaseConnection(profile.id, token);
-      setFbRegistry(updated);
-      setFbActionSuccess(`Removed "${profile.label}" from saved connections.`);
-    } catch (err) {
-      setFbActionError(
-        err instanceof Error
-          ? err.message
-          : 'Failed to remove Firebase connection.',
-      );
-    } finally {
-      setDeletingConnId(null);
-    }
-  };
-
-  const handleTestDraftConnection = async () => {
-    const projectId = newConnProjectId.trim();
-    const apiKey = newConnApiKey.trim();
-    const appId = newConnAppId.trim();
-    const authDomain =
-      newConnAuthDomain.trim() ||
-      (projectId ? `${projectId}.firebaseapp.com` : '');
-    const firestoreDatabaseId = newConnDatabaseId.trim() || '(default)';
-
-    if (!projectId || !apiKey || !appId || !authDomain) {
-      setFbActionError(
-        'Please fill in Project ID, API Key, Auth Domain, and App ID first.',
-      );
-      return;
-    }
-
-    setFbActionError(null);
-    setIsTestingDraft(true);
-    try {
-      const result = await testFirebaseConnection({
-        projectId,
-        apiKey,
-        appId,
-        authDomain,
-        firestoreDatabaseId,
-        storageBucket: newConnStorageBucket.trim(),
-        messagingSenderId: newConnSenderId.trim(),
-        measurementId: newConnMeasurementId.trim(),
-      });
-      setNewConnDraftTest(result);
-    } finally {
-      setIsTestingDraft(false);
-    }
-  };
-
-  const handleSaveNewConnection = async (activateImmediately: boolean) => {
-    const projectId = newConnProjectId.trim();
-    const apiKey = newConnApiKey.trim();
-    const appId = newConnAppId.trim();
-    const authDomain =
-      newConnAuthDomain.trim() ||
-      (projectId ? `${projectId}.firebaseapp.com` : '');
-    const firestoreDatabaseId = newConnDatabaseId.trim() || '(default)';
-    const label =
-      newConnLabel.trim() || (projectId ? `Firebase (${projectId})` : '');
-
-    if (!projectId || !apiKey || !appId || !authDomain) {
-      setFbActionError(
-        'Project ID, API Key, Auth Domain, and App ID are required.',
-      );
-      return;
-    }
-
-    setFbActionError(null);
-    setFbActionSuccess(null);
-    setIsSavingNewConn(true);
-    try {
-      const token = await getAdminIdToken();
-      const updated = await addFirebaseConnection(
-        {
-          label,
-          projectId,
-          apiKey,
-          appId,
-          authDomain,
-          firestoreDatabaseId,
-          storageBucket: newConnStorageBucket.trim(),
-          messagingSenderId: newConnSenderId.trim(),
-          measurementId: newConnMeasurementId.trim(),
-        },
-        token,
-        activateImmediately,
-      );
-      setFbRegistry(updated);
-      setSnippetInput('');
-      setNewConnLabel('');
-      setNewConnProjectId('');
-      setNewConnDatabaseId('(default)');
-      setNewConnApiKey('');
-      setNewConnAuthDomain('');
-      setNewConnAppId('');
-      setNewConnStorageBucket('');
-      setNewConnSenderId('');
-      setNewConnMeasurementId('');
-      setNewConnDraftTest(null);
-
-      if (activateImmediately) {
-        setFbActionSuccess(
-          `Connected & switched to "${projectId}". Reloading app...`,
-        );
-        window.setTimeout(() => {
-          window.location.reload();
-        }, 650);
-      } else {
-        setFbActionSuccess(
-          `Saved "${label}" to your standby Firebase connections.`,
-        );
-      }
-    } catch (err) {
-      setFbActionError(
-        err instanceof Error
-          ? err.message
-          : 'Failed to save new Firebase connection.',
-      );
-    } finally {
-      setIsSavingNewConn(false);
-    }
+    setStorageStats(null);
   };
 
   const copyTextSynchronously = (text: string): boolean => {
@@ -1063,44 +701,6 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     }
     setCopiedHelperKey('domain');
     window.setTimeout(() => setCopiedHelperKey(null), 2000);
-  };
-
-  const handleCopyFirestoreRules = async () => {
-    setFbActionError(null);
-    try {
-      const bundled = getBundledFirestoreRulesText();
-      const rules = bundled || (await fetchFirestoreRulesText());
-      let copied = false;
-      if (navigator.clipboard?.writeText && bundled) {
-        try {
-          await navigator.clipboard.writeText(rules);
-          copied = true;
-        } catch {
-          copied = copyTextSynchronously(rules);
-        }
-      } else {
-        copied = copyTextSynchronously(rules);
-        if (!copied && navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(rules);
-          copied = true;
-        }
-      }
-      if (!copied) {
-        setShowRulesPreview(true);
-        throw new Error(
-          'Clipboard blocked by browser. Tap "View Rules" below to select and copy manually.',
-        );
-      }
-      setCopiedHelperKey('rules');
-      window.setTimeout(() => setCopiedHelperKey(null), 2500);
-    } catch (err) {
-      setShowRulesPreview(true);
-      setFbActionError(
-        err instanceof Error
-          ? err.message
-          : 'Could not copy firestore.rules. Use the Rules box below to copy manually.',
-      );
-    }
   };
 
   const handleRetryFirebaseLoad = async () => {
@@ -1424,7 +1024,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       throw new Error('Please select a valid video file (MP4, WebM, MOV).');
     }
     if (file.size > 95 * 1024 * 1024) {
-      throw new Error('Video file is too large (max ~95 MB for Firebase).');
+      throw new Error('Video file is too large (max ~95 MB for Hosting).');
     }
 
     const rawId =
@@ -1683,7 +1283,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
         setWelcomeCallConfig(nextConfig);
         await persistWelcomeCallConfig(nextConfig);
       }
-      setGallerySuccessMsg('Video removed from Gallery & Firebase.');
+      setGallerySuccessMsg('Video removed from Gallery & Hosting.');
       window.setTimeout(() => setGallerySuccessMsg(null), 2500);
     } catch (err) {
       setGalleryError(
@@ -2037,15 +1637,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     },
     {
       id: 'firebase',
-      label: 'Firebase Connections',
-      description: 'Multiple projects & quota switch',
+      label: 'Hosting Storage',
+      description: 'Server disk usage & retention',
       icon: Database,
-      meta: `${fbRegistry.connections.length}`,
-      highlight: Boolean(
-        firebaseLoadError &&
-          (firebaseLoadError.includes('Quota exceeded') ||
-            firebaseLoadError.includes('resource-exhausted')),
-      ),
     },
   ];
 
@@ -2205,10 +1799,10 @@ export const AdminPage: React.FC<AdminPageProps> = ({
               </h2>
               <p className="mt-1.5 text-xs text-[#9CA3AF] leading-relaxed">
                 Sign in with your authorized Google account to manage customer
-                messages, auto-replies, video calls, and Firebase connections.
+                messages, auto-replies, video calls, and hosting storage.
               </p>
               <p className="mt-2 text-[11px] text-[#6B7280] font-mono">
-                Active Project: {activeFirebaseConfig.projectId}
+                Storage Backend: Self-Hosted Server
               </p>
               <p className="mt-0.5 text-[11px] text-[#6B7280]">
                 Authorized Admin: {ADMIN_EMAIL}
@@ -2249,33 +1843,6 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                     </span>
                   </button>
                 )}
-                {fbRegistry.connections.some(
-                  (c) => c.projectId !== activeFirebaseConfig.projectId,
-                ) && (
-                  <div className="pt-2 border-t border-rose-500/20 space-y-1.5">
-                    <p className="text-[11px] text-rose-100/90">
-                      Need to switch Firebase? Sign in via a previously
-                      configured connection:
-                    </p>
-                    <div className="flex flex-wrap gap-1.5">
-                      {fbRegistry.connections
-                        .filter(
-                          (c) => c.projectId !== activeFirebaseConfig.projectId,
-                        )
-                        .map((conn) => (
-                          <button
-                            key={conn.id}
-                            type="button"
-                            disabled={isSigningIn}
-                            onClick={() => void handleFallbackSignIn(conn)}
-                            className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-medium text-white transition-colors"
-                          >
-                            Use {conn.projectId}
-                          </button>
-                        ))}
-                    </div>
-                  </div>
-                )}
               </div>
             )}
 
@@ -2308,7 +1875,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
 
               <div className="p-4 border-t border-white/[0.07] text-xs text-[#6B7280] space-y-1">
                 <p className="text-[#9CA3AF] font-medium truncate">
-                  {effectiveAdminUser?.email || ADMIN_EMAIL}
+                  {authUser?.email || ADMIN_EMAIL}
                 </p>
                 <p>
                   {isOnline ? 'Online' : 'Offline'} ·{' '}
@@ -2357,7 +1924,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
 
                   <div className="p-4 border-t border-white/[0.08] text-xs text-[#6B7280] space-y-1">
                     <p className="text-[#9CA3AF] font-medium truncate">
-                      {effectiveAdminUser?.email || ADMIN_EMAIL}
+                      {authUser?.email || ADMIN_EMAIL}
                     </p>
                     <p>
                       {isOnline ? 'Online' : 'Offline'} ·{' '}
@@ -2382,76 +1949,14 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                       <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
                       <div className="min-w-0 space-y-1">
                         <p className="text-sm font-semibold text-rose-200">
-                          {firebaseLoadError.includes('Quota exceeded') ||
-                          firebaseLoadError.includes('resource-exhausted')
-                            ? 'Firebase Daily Quota Exceeded'
-                            : firebaseLoadError.includes(
-                                  'Missing or insufficient permissions',
-                                ) ||
-                                firebaseLoadError.includes('permission-denied')
-                              ? 'Firebase Rules Blocked Loading Data'
-                              : 'Failed to Load Saved Data from Firebase'}
+                          Failed to Load Saved Data from Hosting Server
                         </p>
                         <p className="text-xs text-rose-100/85 leading-relaxed">
-                          {firebaseLoadError.includes('Quota exceeded') ||
-                          firebaseLoadError.includes('resource-exhausted')
-                            ? `Project "${activeFirebaseConfig.projectId}" reached its daily Firestore quota. Switch to another Firebase connection below or add a new project.`
-                            : firebaseLoadError.includes(
-                                  'Missing or insufficient permissions',
-                                ) ||
-                                firebaseLoadError.includes('permission-denied')
-                              ? `Firestore Security Rules on "${activeFirebaseConfig.projectId}" (${activeFirebaseConfig.firestoreDatabaseId}) are blocking read access. Publish firestore.rules in Firebase Console under ${ADMIN_EMAIL}.`
-                              : firebaseLoadError}
+                          {firebaseLoadError}
                         </p>
-                        {firebaseLoadError.includes(
-                          'Free daily read units per project',
-                        ) && (
-                          <p className="text-[11px] text-rose-200/90 break-all">
-                            Console:{' '}
-                            {`https://console.firebase.google.com/project/${activeFirebaseConfig.projectId}/firestore/databases/${activeFirebaseConfig.firestoreDatabaseId}/data?openUpgradeDialog=true`}
-                          </p>
-                        )}
                       </div>
                     </div>
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      {(firebaseLoadError.includes(
-                        'Missing or insufficient permissions',
-                      ) ||
-                        firebaseLoadError.includes('permission-denied')) && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() => void handleCopyFirestoreRules()}
-                            className="min-h-[38px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white flex items-center gap-1.5 shrink-0 transition-colors whitespace-nowrap"
-                          >
-                            <Copy className="w-3.5 h-3.5" />
-                            <span>
-                              {copiedHelperKey === 'rules'
-                                ? 'Rules Copied!'
-                                : 'Copy firestore.rules'}
-                            </span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setShowRulesPreview((prev) => !prev)
-                            }
-                            className="min-h-[38px] px-3 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-medium text-white flex items-center gap-1.5 shrink-0 transition-colors whitespace-nowrap"
-                          >
-                            <span>
-                              {showRulesPreview ? 'Hide Rules' : 'View Rules'}
-                            </span>
-                          </button>
-                        </>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => selectSection('firebase')}
-                        className="min-h-[38px] px-3 rounded-xl bg-[#0099FF] hover:bg-[#19A5FF] text-xs font-semibold text-white flex items-center gap-1.5 shrink-0 transition-colors whitespace-nowrap"
-                      >
-                        <Database className="w-3.5 h-3.5" />
-                        <span>Switch Firebase</span>
-                      </button>
                       <button
                         type="button"
                         onClick={() => void handleRetryFirebaseLoad()}
@@ -2462,20 +1967,6 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                       </button>
                     </div>
                   </div>
-                  {showRulesPreview && (
-                    <div className="mt-3 pt-3 border-t border-rose-500/25 space-y-2">
-                      <p className="text-[11px] text-rose-100/90">
-                        Paste all of this into Firebase Console → Firestore Database → Rules → Publish (admin: {ADMIN_EMAIL}):
-                      </p>
-                      <textarea
-                        readOnly
-                        rows={7}
-                        value={getBundledFirestoreRulesText()}
-                        onFocus={(e) => e.currentTarget.select()}
-                        className="w-full rounded-xl bg-[#0B0D11] border border-white/10 p-2.5 text-[11px] font-mono text-[#E5E7EB]"
-                      />
-                    </div>
-                  )}
                 </div>
               )}
 
@@ -2532,7 +2023,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                           </h2>
                           <p className="mt-0.5 text-xs text-[#9CA3AF]">
                             Live count of visitors who installed the app on
-                            their device ({firebaseReady ? 'Connected' : 'Pending'} ·{' '}
+                            their device (Hosting Connected ·{' '}
                             {isOnline ? 'Online' : 'Offline'})
                           </p>
                         </div>
@@ -2544,8 +2035,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({
 
                     {installsError ? (
                       <div className="px-4 py-3 text-xs text-amber-200 bg-amber-500/10 break-all">
-                        Publish the updated Firestore rules to view install
-                        analytics ({installsError}).
+                        Could not load install analytics from hosting server (
+                        {installsError}).
                       </div>
                     ) : (
                       <>
@@ -2757,7 +2248,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
 
                   {conversations.length === 0 ? (
                     <div className="px-4 py-12 text-center text-sm text-[#9CA3AF]">
-                      No customer messages in Firebase yet.
+                      No customer messages saved on hosting yet.
                     </div>
                   ) : (
                     <div className="grid grid-cols-1 md:grid-cols-12 min-h-[480px]">
@@ -3584,11 +3075,11 @@ export const AdminPage: React.FC<AdminPageProps> = ({
 
                     {welcomeCallLoadState === 'loading' ? (
                       <div className="py-5 text-center text-xs sm:text-sm text-[#9CA3AF]">
-                        Loading welcome call settings from Firebase...
+                        Loading welcome call settings from Hosting...
                       </div>
                     ) : welcomeCallLoadState === 'error' ? (
                       <div className="py-5 text-center text-xs sm:text-sm text-rose-300">
-                        Could not load saved welcome video from Firebase. Check
+                        Could not load saved welcome video from Hosting. Check
                         the error banner above and tap Retry before editing.
                       </div>
                     ) : welcomeCallConfig.videoId &&
@@ -3601,7 +3092,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                                 'Welcome Video'}
                             </p>
                             <p className="text-xs text-[#9CA3AF] tabular-nums">
-                              Saved in Firebase · Duration{' '}
+                              Saved on Hosting · Duration{' '}
                               {welcomeCallConfig.videoDurationSec}s
                             </p>
                           </div>
@@ -3666,7 +3157,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                       <div className="rounded-xl bg-[#0E1117] border border-dashed border-white/[0.14] p-5 text-center space-y-3">
                         <p className="text-xs sm:text-sm text-[#9CA3AF]">
                           {welcomeCallConfig.videoId
-                            ? 'Loading saved welcome video from Firebase...'
+                            ? 'Loading saved welcome video from Hosting...'
                             : 'Upload a welcome video file or pick one from your Gallery to play automatically on a customer’s 1st video call.'}
                         </p>
                         <div className="flex flex-wrap items-center justify-center gap-2">
@@ -3679,7 +3170,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                             <Upload className="w-4 h-4" />
                             <span>
                               {isSavingCall
-                                ? 'Uploading to Firebase...'
+                                ? 'Uploading to Hosting...'
                                 : 'Upload Welcome Video'}
                             </span>
                           </button>
@@ -3840,9 +3331,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                         <Check className="w-4 h-4" />
                         <span>
                           {isSavingCall
-                            ? 'Saving to Firebase...'
+                            ? 'Saving to Hosting...'
                             : callSaved
-                              ? 'Saved to Firebase'
+                              ? 'Saved on Hosting'
                               : 'Save Call Settings'}
                         </span>
                       </button>
@@ -3964,7 +3455,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                           onClick={() => selectSection('firebase')}
                           className="text-xs font-semibold text-amber-300 underline whitespace-nowrap self-start sm:self-auto"
                         >
-                          Open Firebase Connections
+                          Open Hosting Storage
                         </button>
                       </div>
                     )}
@@ -4008,7 +3499,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
 
                         {previewGalleryItem.loading ? (
                           <div className="h-48 rounded-lg bg-[#12151C] flex items-center justify-center text-xs text-[#9CA3AF]">
-                            Loading video stream from Firebase...
+                            Loading video stream from Hosting...
                           </div>
                         ) : previewGalleryItem.url ? (
                           <video
@@ -4320,8 +3811,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                       Header Name, Profile Logo &amp; App Icon
                     </h2>
                     <p className="mt-0.5 text-xs text-[#9CA3AF]">
-                      Saved in Firebase for the chat header and the Add to Home
-                      Screen app icon
+                      Saved on your hosting server for the chat header and the
+                      Add to Home Screen app icon
                     </p>
                   </div>
 
@@ -4533,7 +4024,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                           {isSavingBrand
                             ? 'Saving...'
                             : brandSaved
-                              ? 'Saved to Firebase'
+                              ? 'Saved on Hosting'
                               : 'Save Branding'}
                         </span>
                       </button>
@@ -4542,11 +4033,11 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                 </section>
               )}
 
-              {/* SECTION 7: MULTI-FIREBASE CONNECTIONS & QUOTA SWITCHER */}
+              {/* SECTION 7: HOSTING STORAGE & DATA RETENTION */}
               {activeSection === 'firebase' && (
                 <div className="space-y-5">
-                  {/* Active Connection Banner */}
-                  <section className="rounded-2xl bg-[#12151C] border border-white/[0.08] p-4 space-y-3">
+                  {/* Live Hosting Server Status */}
+                  <section className="rounded-2xl bg-[#12151C] border border-white/[0.08] p-4 space-y-4">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div className="flex items-start gap-3 min-w-0">
                         <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-500/25 flex items-center justify-center text-emerald-400 shrink-0">
@@ -4555,576 +4046,159 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                         <div className="min-w-0">
                           <div className="flex flex-wrap items-center gap-2">
                             <h2 className="text-sm font-semibold text-[#F3F5F8]">
-                              Active Firebase Connection
+                              Self-Hosted Server Storage
                             </h2>
                             <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/30 text-[11px] font-semibold text-emerald-300">
-                              Live Now
+                              Live on Your Hosting
                             </span>
+                            {storageStats?.runtime && (
+                              <span className="px-2 py-0.5 rounded-md bg-white/[0.07] text-[11px] font-mono text-[#D1D5DB] uppercase">
+                                {storageStats.runtime}
+                              </span>
+                            )}
                           </div>
-                          <p className="mt-1 text-xs text-[#9CA3AF] font-mono break-all">
-                            {activeFirebaseConfig.projectId} · DB:{' '}
-                            {activeFirebaseConfig.firestoreDatabaseId}
-                          </p>
-                        </div>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          disabled={testingConnId === fbRegistry.activeId}
-                          onClick={() =>
-                            void handleTestSavedConnection(
-                              fbRegistry.activeConfig,
-                            )
-                          }
-                          className="min-h-[40px] px-3.5 rounded-xl bg-white/[0.07] hover:bg-white/[0.12] disabled:opacity-50 text-xs font-medium text-[#F3F5F8] flex items-center gap-1.5 transition-colors whitespace-nowrap"
-                        >
-                          <RefreshCw
-                            className={`w-3.5 h-3.5 ${
-                              testingConnId === fbRegistry.activeId
-                                ? 'animate-spin'
-                                : ''
-                            }`}
-                          />
-                          <span>
-                            {testingConnId === fbRegistry.activeId
-                              ? 'Testing...'
-                              : 'Test Active'}
-                          </span>
-                        </button>
-                      </div>
-                    </div>
-
-                    {fbActionError && (
-                      <div className="rounded-xl bg-rose-500/12 border border-rose-500/25 px-3 py-2 text-xs text-rose-200">
-                        {fbActionError}
-                      </div>
-                    )}
-                    {fbActionSuccess && (
-                      <div className="rounded-xl bg-emerald-500/12 border border-emerald-500/25 px-3 py-2 text-xs text-emerald-200">
-                        {fbActionSuccess}
-                      </div>
-                    )}
-                  </section>
-
-                  {/* Saved Connections List */}
-                  <section className="rounded-2xl bg-[#12151C] border border-white/[0.08] overflow-hidden">
-                    <div className="px-4 py-3.5 border-b border-white/[0.08] flex items-center justify-between gap-3">
-                      <div>
-                        <h2 className="text-sm font-semibold text-[#F3F5F8]">
-                          Saved Firebase Connections ({fbRegistry.connections.length})
-                        </h2>
-                        <p className="mt-0.5 text-xs text-[#9CA3AF]">
-                          Switch immediately to any standby Firebase project when
-                          the current project&apos;s quota runs out.
-                        </p>
-                      </div>
-                    </div>
-
-                    <div className="divide-y divide-white/[0.06]">
-                      {fbRegistry.connections.map((conn) => {
-                        const isActive =
-                          conn.id === fbRegistry.activeId ||
-                          (conn.projectId === activeFirebaseConfig.projectId &&
-                            conn.firestoreDatabaseId ===
-                              activeFirebaseConfig.firestoreDatabaseId);
-                        const testResult = fbTestResults[conn.id];
-                        const isTesting = testingConnId === conn.id;
-                        const isSwitching = switchingConnId === conn.id;
-                        const isDeleting = deletingConnId === conn.id;
-
-                        return (
-                          <div
-                            key={conn.id}
-                            className={`p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
-                              isActive ? 'bg-emerald-500/[0.04]' : ''
-                            }`}
-                          >
-                            <div className="min-w-0 space-y-1">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span className="text-sm font-semibold text-[#F3F5F8] truncate">
-                                  {conn.label}
-                                </span>
-                                {isActive ? (
-                                  <span className="px-2 py-0.5 rounded-md bg-emerald-500/20 text-[11px] font-semibold text-emerald-300">
-                                    Active
-                                  </span>
-                                ) : (
-                                  <span className="px-2 py-0.5 rounded-md bg-white/[0.06] text-[11px] font-medium text-[#9CA3AF]">
-                                    Standby
-                                  </span>
-                                )}
-                                {testResult && (
-                                  <span
-                                    className={`px-2 py-0.5 rounded-md text-[11px] font-medium ${
-                                      testResult.status === 'healthy'
-                                        ? 'bg-emerald-500/15 text-emerald-300'
-                                        : testResult.status ===
-                                            'permission_denied'
-                                          ? 'bg-amber-500/15 text-amber-300'
-                                          : 'bg-rose-500/15 text-rose-300'
-                                    }`}
-                                  >
-                                    {testResult.status === 'healthy'
-                                      ? `Healthy · ${testResult.latencyMs}ms`
-                                      : testResult.status === 'quota_exceeded'
-                                        ? 'Quota Exceeded'
-                                        : testResult.status ===
-                                            'permission_denied'
-                                          ? 'Rules Needed'
-                                          : testResult.status === 'offline'
-                                            ? 'Offline'
-                                            : 'Error'}
-                                  </span>
-                                )}
-                              </div>
-
-                              <p className="text-xs text-[#9CA3AF] font-mono break-all">
-                                Project: {conn.projectId} · DB:{' '}
-                                {conn.firestoreDatabaseId || '(default)'}
-                              </p>
-                              {testResult && (
-                                <p className="text-[11px] text-[#9CA3AF]">
-                                  {testResult.message}
-                                </p>
-                              )}
-                            </div>
-
-                            <div className="flex flex-wrap items-center gap-2 shrink-0">
-                              <button
-                                type="button"
-                                disabled={isTesting}
-                                onClick={() =>
-                                  void handleTestSavedConnection(conn)
-                                }
-                                className="min-h-[38px] px-3 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] disabled:opacity-50 text-xs font-medium text-[#E5E7EB] transition-colors whitespace-nowrap"
-                              >
-                                {isTesting ? 'Testing...' : 'Test'}
-                              </button>
-
-                              {!isActive && (
-                                <>
-                                  <button
-                                    type="button"
-                                    disabled={isSwitching}
-                                    onClick={() =>
-                                      void handleActivateConnection(conn)
-                                    }
-                                    className="min-h-[38px] px-3.5 rounded-xl bg-[#0099FF] hover:bg-[#19A5FF] disabled:opacity-50 text-xs font-semibold text-white flex items-center gap-1.5 transition-colors whitespace-nowrap"
-                                  >
-                                    <Check className="w-3.5 h-3.5" />
-                                    <span>
-                                      {isSwitching
-                                        ? 'Switching...'
-                                        : 'Switch to This'}
-                                    </span>
-                                  </button>
-
-                                  {fbRegistry.connections.length > 1 && (
-                                    <button
-                                      type="button"
-                                      disabled={isDeleting}
-                                      onClick={() =>
-                                        void handleDeleteSavedConnection(conn)
-                                      }
-                                      aria-label={`Delete ${conn.label}`}
-                                      className="min-h-[38px] min-w-[38px] rounded-xl bg-white/[0.05] hover:bg-rose-500/20 text-[#9CA3AF] hover:text-rose-300 flex items-center justify-center transition-colors"
-                                    >
-                                      <Trash2 className="w-4 h-4" />
-                                    </button>
-                                  )}
-                                </>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </section>
-
-                  {/* 24-Hour Auto-Delete & Server Quota Cleanup */}
-                  <section className="rounded-2xl bg-[#12151C] border border-white/[0.08] overflow-hidden">
-                    <div className="px-4 py-3.5 border-b border-white/[0.08] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div className="flex items-start gap-2.5">
-                        <Clock className="w-4 h-4 text-[#0099FF] mt-0.5 shrink-0" />
-                        <div>
-                          <h2 className="text-sm font-semibold text-[#F3F5F8]">
-                            24-Hour Auto-Delete Across All Servers
-                          </h2>
-                          <p className="mt-0.5 text-xs text-[#9CA3AF]">
-                            Customer messages &amp; conversations older than 24
-                            hours are automatically removed from every server
-                            and local cache. Admin setups &amp; install stats
-                            are kept.
+                          <p className="mt-1 text-xs text-[#9CA3AF] leading-relaxed">
+                            All customer conversations, voice recordings, call
+                            videos, gallery items, branding, and install records
+                            are stored directly on your hosting server disk (
+                            <code className="text-[#E5E7EB]">public_html/api/data</code>
+                            ).
                           </p>
                         </div>
                       </div>
 
                       <button
                         type="button"
-                        disabled={isRunningCleanup}
-                        onClick={() => void runMultiServerCleanup(true)}
-                        className="min-h-[38px] px-3.5 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] disabled:opacity-50 text-xs font-semibold text-[#F3F5F8] flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                        disabled={isLoadingStorageStats}
+                        onClick={() => void loadHostingStorageStats()}
+                        className="min-h-[40px] px-3.5 rounded-xl bg-white/[0.07] hover:bg-white/[0.12] disabled:opacity-50 text-xs font-medium text-[#F3F5F8] flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
                       >
-                        <Trash2 className="w-3.5 h-3.5 text-rose-400" />
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${
+                            isLoadingStorageStats ? 'animate-spin' : ''
+                          }`}
+                        />
                         <span>
-                          {isRunningCleanup
-                            ? 'Cleaning...'
-                            : 'Clean 24h History Now'}
+                          {isLoadingStorageStats ? 'Refreshing...' : 'Refresh'}
                         </span>
                       </button>
                     </div>
 
-                    {cleanupReport && cleanupReport.results.length > 0 && (
-                      <div className="divide-y divide-white/[0.06]">
-                        {cleanupReport.results.map((res) => {
-                          const matchingConn = fbRegistry.connections.find(
-                            (c) => c.projectId === res.projectId,
-                          );
-                          const isVerifying =
-                            matchingConn !== undefined &&
-                            cleaningStandbyId === matchingConn.id;
-                          return (
-                            <div
-                              key={`${res.projectId}_${res.label}`}
-                              className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
-                            >
-                              <div className="min-w-0">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <span className="text-xs font-semibold text-[#F3F5F8] truncate">
-                                    {res.label}
-                                  </span>
-                                  <span
-                                    className={`px-2 py-0.5 rounded-md text-[11px] font-medium ${
-                                      res.status === 'cleaned'
-                                        ? 'bg-emerald-500/15 text-emerald-300'
-                                        : res.status === 'skipped_recent'
-                                          ? 'bg-white/[0.07] text-[#9CA3AF]'
-                                          : res.status === 'auth_needed'
-                                            ? 'bg-amber-500/15 text-amber-300'
-                                            : 'bg-rose-500/15 text-rose-300'
-                                    }`}
-                                  >
-                                    {res.status === 'cleaned'
-                                      ? `Cleaned (${res.deletedConversations} chats / ${res.deletedMessages} msgs)`
-                                      : res.status === 'skipped_recent'
-                                        ? 'Checked Recently'
-                                        : res.status === 'auth_needed'
-                                          ? 'Sign In to Clean Standby'
-                                          : 'Cleanup Error'}
-                                  </span>
-                                </div>
-                                <p className="mt-0.5 text-[11px] text-[#9CA3AF] font-mono break-all">
-                                  {res.projectId}
-                                </p>
-                                {res.error && (
-                                  <p className="mt-0.5 text-[11px] text-rose-300">
-                                    {res.error}
-                                  </p>
-                                )}
-                              </div>
+                    <div className="rounded-xl bg-emerald-500/[0.08] border border-emerald-500/25 px-3.5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="space-y-0.5">
+                        <p className="text-xs font-semibold text-emerald-300">
+                          Unlimited Retention · Permanent Storage Active
+                        </p>
+                        <p className="text-xs text-[#9CA3AF]">
+                          Automatic 24-hour customer chat &amp; media clearing
+                          is permanently disabled across the server and browser
+                          cache.
+                        </p>
+                      </div>
+                      <span className="px-2.5 py-1 rounded-lg bg-emerald-500/20 text-[11px] font-semibold text-emerald-200 whitespace-nowrap self-start sm:self-center">
+                        24h Auto-Delete: OFF
+                      </span>
+                    </div>
 
-                              {res.status === 'auth_needed' && matchingConn && (
-                                <button
-                                  type="button"
-                                  disabled={isVerifying || isRunningCleanup}
-                                  onClick={() =>
-                                    void handleVerifyAndCleanStandbyServer(
-                                      matchingConn,
-                                    )
-                                  }
-                                  className="min-h-[34px] px-3 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-xs font-medium text-amber-200 whitespace-nowrap shrink-0 transition-colors"
-                                >
-                                  {isVerifying
-                                    ? 'Verifying...'
-                                    : 'Verify & Clean'}
-                                </button>
-                              )}
-                            </div>
-                          );
-                        })}
+                    {storageStatsError && (
+                      <div className="rounded-xl bg-rose-500/12 border border-rose-500/25 px-3 py-2 text-xs text-rose-200">
+                        {storageStatsError}
                       </div>
                     )}
                   </section>
 
-                  {/* Add New Firebase Connection */}
+                  {/* Hosting Disk Usage Metrics */}
                   <section className="rounded-2xl bg-[#12151C] border border-white/[0.08] overflow-hidden">
-                    <div className="px-4 py-3.5 border-b border-white/[0.08] flex items-center gap-2.5">
-                      <Plus className="w-4 h-4 text-[#0099FF]" />
-                      <div>
-                        <h2 className="text-sm font-semibold text-[#F3F5F8]">
-                          Add New Firebase Connection
-                        </h2>
-                        <p className="mt-0.5 text-xs text-[#9CA3AF]">
-                          Paste your Firebase Web Config snippet from Firebase
-                          Console or enter the fields manually.
-                        </p>
-                      </div>
+                    <div className="px-4 py-3.5 border-b border-white/[0.08]">
+                      <h2 className="text-sm font-semibold text-[#F3F5F8]">
+                        Hosting Disk &amp; Record Breakdown
+                      </h2>
+                      <p className="mt-0.5 text-xs text-[#9CA3AF]">
+                        Real-time usage from your hosting storage directory
+                      </p>
                     </div>
 
-                    <div className="p-4 space-y-4">
-                      <div>
-                        <label
-                          htmlFor="fb-snippet-input"
-                          className="block text-xs font-medium text-[#9CA3AF] mb-1.5"
-                        >
-                          Quick Paste Firebase Config (JS snippet or JSON)
-                        </label>
-                        <textarea
-                          id="fb-snippet-input"
-                          rows={4}
-                          value={snippetInput}
-                          onChange={(e) =>
-                            handleParseConfigSnippet(e.target.value)
-                          }
-                          placeholder={
-                            'const firebaseConfig = {\n  apiKey: "...",\n  authDomain: "...",\n  projectId: "...",\n  appId: "..."\n};'
-                          }
-                          className="w-full rounded-xl bg-[#0E1117] border border-white/[0.08] p-3 text-xs font-mono text-[#F3F5F8] placeholder:text-[#6B7280] focus:outline-none focus:border-[#0099FF]/60"
-                        />
+                    <div className="p-4 grid grid-cols-2 sm:grid-cols-3 gap-3">
+                      <div className="rounded-xl bg-[#0E1117] border border-white/[0.07] p-3.5">
+                        <p className="text-xs text-[#9CA3AF]">Conversations</p>
+                        <p className="mt-1.5 text-xl font-semibold text-[#F3F5F8] tabular-nums">
+                          {storageStats ? storageStats.conversationsCount : '—'}
+                        </p>
                       </div>
 
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <div>
-                          <label
-                            htmlFor="fb-conn-label"
-                            className="block text-xs font-medium text-[#9CA3AF] mb-1.5"
-                          >
-                            Connection Label
-                          </label>
-                          <input
-                            id="fb-conn-label"
-                            type="text"
-                            value={newConnLabel}
-                            onChange={(e) => setNewConnLabel(e.target.value)}
-                            placeholder="Backup Firebase 2"
-                            className="w-full min-h-[42px] rounded-xl bg-[#0E1117] border border-white/[0.08] px-3 text-xs sm:text-sm text-[#F3F5F8] placeholder:text-[#6B7280] focus:outline-none focus:border-[#0099FF]/60"
-                          />
-                        </div>
-
-                        <div>
-                          <label
-                            htmlFor="fb-conn-project"
-                            className="block text-xs font-medium text-[#9CA3AF] mb-1.5"
-                          >
-                            Project ID *
-                          </label>
-                          <input
-                            id="fb-conn-project"
-                            type="text"
-                            value={newConnProjectId}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              setNewConnProjectId(val);
-                              if (!newConnAuthDomain && val.trim()) {
-                                setNewConnAuthDomain(
-                                  `${val.trim()}.firebaseapp.com`,
-                                );
-                              }
-                            }}
-                            placeholder="my-project-id"
-                            className="w-full min-h-[42px] rounded-xl bg-[#0E1117] border border-white/[0.08] px-3 text-xs sm:text-sm font-mono text-[#F3F5F8] placeholder:text-[#6B7280] focus:outline-none focus:border-[#0099FF]/60"
-                          />
-                        </div>
-
-                        <div>
-                          <label
-                            htmlFor="fb-conn-db"
-                            className="block text-xs font-medium text-[#9CA3AF] mb-1.5"
-                          >
-                            Firestore Database ID *
-                          </label>
-                          <input
-                            id="fb-conn-db"
-                            type="text"
-                            value={newConnDatabaseId}
-                            onChange={(e) =>
-                              setNewConnDatabaseId(e.target.value)
-                            }
-                            placeholder="(default)"
-                            className="w-full min-h-[42px] rounded-xl bg-[#0E1117] border border-white/[0.08] px-3 text-xs sm:text-sm font-mono text-[#F3F5F8] placeholder:text-[#6B7280] focus:outline-none focus:border-[#0099FF]/60"
-                          />
-                        </div>
-
-                        <div>
-                          <label
-                            htmlFor="fb-conn-apikey"
-                            className="block text-xs font-medium text-[#9CA3AF] mb-1.5"
-                          >
-                            API Key *
-                          </label>
-                          <input
-                            id="fb-conn-apikey"
-                            type="text"
-                            value={newConnApiKey}
-                            onChange={(e) => setNewConnApiKey(e.target.value)}
-                            placeholder="AIzaSy..."
-                            className="w-full min-h-[42px] rounded-xl bg-[#0E1117] border border-white/[0.08] px-3 text-xs sm:text-sm font-mono text-[#F3F5F8] placeholder:text-[#6B7280] focus:outline-none focus:border-[#0099FF]/60"
-                          />
-                        </div>
-
-                        <div>
-                          <label
-                            htmlFor="fb-conn-authdomain"
-                            className="block text-xs font-medium text-[#9CA3AF] mb-1.5"
-                          >
-                            Auth Domain *
-                          </label>
-                          <input
-                            id="fb-conn-authdomain"
-                            type="text"
-                            value={newConnAuthDomain}
-                            onChange={(e) =>
-                              setNewConnAuthDomain(e.target.value)
-                            }
-                            placeholder="my-project-id.firebaseapp.com"
-                            className="w-full min-h-[42px] rounded-xl bg-[#0E1117] border border-white/[0.08] px-3 text-xs sm:text-sm font-mono text-[#F3F5F8] placeholder:text-[#6B7280] focus:outline-none focus:border-[#0099FF]/60"
-                          />
-                        </div>
-
-                        <div>
-                          <label
-                            htmlFor="fb-conn-appid"
-                            className="block text-xs font-medium text-[#9CA3AF] mb-1.5"
-                          >
-                            App ID *
-                          </label>
-                          <input
-                            id="fb-conn-appid"
-                            type="text"
-                            value={newConnAppId}
-                            onChange={(e) => setNewConnAppId(e.target.value)}
-                            placeholder="1:123456:web:abcdef"
-                            className="w-full min-h-[42px] rounded-xl bg-[#0E1117] border border-white/[0.08] px-3 text-xs sm:text-sm font-mono text-[#F3F5F8] placeholder:text-[#6B7280] focus:outline-none focus:border-[#0099FF]/60"
-                          />
-                        </div>
-
-                        <div>
-                          <label
-                            htmlFor="fb-conn-bucket"
-                            className="block text-xs font-medium text-[#9CA3AF] mb-1.5"
-                          >
-                            Storage Bucket
-                          </label>
-                          <input
-                            id="fb-conn-bucket"
-                            type="text"
-                            value={newConnStorageBucket}
-                            onChange={(e) =>
-                              setNewConnStorageBucket(e.target.value)
-                            }
-                            placeholder="my-project-id.firebasestorage.app"
-                            className="w-full min-h-[42px] rounded-xl bg-[#0E1117] border border-white/[0.08] px-3 text-xs sm:text-sm font-mono text-[#F3F5F8] placeholder:text-[#6B7280] focus:outline-none focus:border-[#0099FF]/60"
-                          />
-                        </div>
-
-                        <div>
-                          <label
-                            htmlFor="fb-conn-sender"
-                            className="block text-xs font-medium text-[#9CA3AF] mb-1.5"
-                          >
-                            Messaging Sender ID
-                          </label>
-                          <input
-                            id="fb-conn-sender"
-                            type="text"
-                            value={newConnSenderId}
-                            onChange={(e) => setNewConnSenderId(e.target.value)}
-                            placeholder="764306020253"
-                            className="w-full min-h-[42px] rounded-xl bg-[#0E1117] border border-white/[0.08] px-3 text-xs sm:text-sm font-mono text-[#F3F5F8] placeholder:text-[#6B7280] focus:outline-none focus:border-[#0099FF]/60"
-                          />
-                        </div>
+                      <div className="rounded-xl bg-[#0E1117] border border-white/[0.07] p-3.5">
+                        <p className="text-xs text-[#9CA3AF]">Total Messages</p>
+                        <p className="mt-1.5 text-xl font-semibold text-[#F3F5F8] tabular-nums">
+                          {storageStats ? storageStats.messagesCount : '—'}
+                        </p>
                       </div>
 
-                      {newConnDraftTest && (
-                        <div
-                          className={`rounded-xl border px-3 py-2 text-xs ${
-                            newConnDraftTest.status === 'healthy'
-                              ? 'bg-emerald-500/12 border-emerald-500/25 text-emerald-200'
-                              : newConnDraftTest.status === 'permission_denied'
-                                ? 'bg-amber-500/12 border-amber-500/25 text-amber-200'
-                                : 'bg-rose-500/12 border-rose-500/25 text-rose-200'
-                          }`}
-                        >
-                          {newConnDraftTest.message} (
-                          {newConnDraftTest.latencyMs}ms)
-                        </div>
-                      )}
+                      <div className="rounded-xl bg-[#0E1117] border border-white/[0.07] p-3.5">
+                        <p className="text-xs text-[#9CA3AF]">
+                          Media Files (Audio &amp; Video)
+                        </p>
+                        <p className="mt-1.5 text-xl font-semibold text-[#F3F5F8] tabular-nums">
+                          {storageStats ? storageStats.mediaFilesCount : '—'}
+                        </p>
+                      </div>
 
-                      {fbActionError && (
-                        <div className="rounded-xl bg-rose-500/12 border border-rose-500/25 px-3 py-2 text-xs text-rose-200">
-                          {fbActionError}
-                        </div>
-                      )}
-                      {fbActionSuccess && (
-                        <div className="rounded-xl bg-emerald-500/12 border border-emerald-500/25 px-3 py-2 text-xs text-emerald-200">
-                          {fbActionSuccess}
-                        </div>
-                      )}
+                      <div className="rounded-xl bg-[#0E1117] border border-white/[0.07] p-3.5">
+                        <p className="text-xs text-[#9CA3AF]">
+                          Total Storage Used
+                        </p>
+                        <p className="mt-1.5 text-xl font-semibold text-emerald-400 tabular-nums">
+                          {storageStats
+                            ? storageStats.totalDataBytes > 0
+                              ? formatFileSize(storageStats.totalDataBytes)
+                              : '0 KB'
+                            : '—'}
+                        </p>
+                        {storageStats && (
+                          <p className="mt-0.5 text-[11px] text-[#6B7280] tabular-nums">
+                            Media:{' '}
+                            {storageStats.totalMediaBytes > 0
+                              ? formatFileSize(storageStats.totalMediaBytes)
+                              : '0 KB'}
+                          </p>
+                        )}
+                      </div>
 
-                      <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
-                        <button
-                          type="button"
-                          disabled={isTestingDraft || isSavingNewConn}
-                          onClick={() => void handleTestDraftConnection()}
-                          className="min-h-[42px] px-3.5 rounded-xl bg-white/[0.07] hover:bg-white/[0.12] disabled:opacity-50 text-xs font-medium text-[#F3F5F8] transition-colors whitespace-nowrap"
-                        >
-                          {isTestingDraft ? 'Testing...' : 'Test Connection'}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isSavingNewConn}
-                          onClick={() => void handleSaveNewConnection(false)}
-                          className="min-h-[42px] px-4 rounded-xl bg-white/[0.1] hover:bg-white/[0.16] disabled:opacity-50 text-xs font-semibold text-[#F3F5F8] transition-colors whitespace-nowrap"
-                        >
-                          Save Standby
-                        </button>
-                        <button
-                          type="button"
-                          disabled={isSavingNewConn}
-                          onClick={() => void handleSaveNewConnection(true)}
-                          className="min-h-[42px] px-4 rounded-xl bg-[#0099FF] hover:bg-[#19A5FF] disabled:opacity-50 text-xs font-semibold text-white flex items-center gap-1.5 transition-colors whitespace-nowrap"
-                        >
-                          <Check className="w-4 h-4" />
-                          <span>
-                            {isSavingNewConn
-                              ? 'Saving...'
-                              : 'Save & Switch Now'}
-                          </span>
-                        </button>
+                      <div className="rounded-xl bg-[#0E1117] border border-white/[0.07] p-3.5">
+                        <p className="text-xs text-[#9CA3AF]">Gallery Videos</p>
+                        <p className="mt-1.5 text-xl font-semibold text-[#F3F5F8] tabular-nums">
+                          {storageStats ? storageStats.galleryCount : '—'}
+                        </p>
+                      </div>
+
+                      <div className="rounded-xl bg-[#0E1117] border border-white/[0.07] p-3.5">
+                        <p className="text-xs text-[#9CA3AF]">App Installs</p>
+                        <p className="mt-1.5 text-xl font-semibold text-[#F3F5F8] tabular-nums">
+                          {storageStats ? storageStats.installsCount : '—'}
+                        </p>
                       </div>
                     </div>
                   </section>
 
-                  {/* Setup Checklist for Any New Manual Firebase Project */}
+                  {/* Admin Google Sign-In Domain Helper */}
                   <section className="rounded-2xl bg-[#12151C] border border-white/[0.08] p-4 space-y-3">
                     <h2 className="text-sm font-semibold text-[#F3F5F8]">
-                      Checklist for Any New Firebase Project
+                      Admin Google Sign-In Verification
                     </h2>
-                    <ol className="space-y-2 text-xs text-[#9CA3AF] list-decimal list-inside leading-relaxed">
-                      <li>
-                        Create a Firestore Database (Standard or Enterprise)
-                        with ID{' '}
-                        <code className="text-[#E5E7EB]">(default)</code> and
-                        publish <code className="text-[#E5E7EB]">firestore.rules</code>{' '}
-                        under Firestore Database → Rules.
-                      </li>
-                      <li>
-                        Enable <strong className="text-[#E5E7EB]">Google</strong>{' '}
-                        sign-in under Authentication → Sign-in method.
-                      </li>
-                      <li>
-                        Add this app&apos;s domain under Authentication →
-                        Settings → Authorized domains:{' '}
-                        <code className="text-[#E5E7EB] break-all">
-                          {typeof window !== 'undefined'
-                            ? window.location.hostname
-                            : ''}
-                        </code>
-                      </li>
-                    </ol>
+                    <p className="text-xs text-[#9CA3AF] leading-relaxed">
+                      Only <strong className="text-[#E5E7EB]">{ADMIN_EMAIL}</strong>{' '}
+                      can access the admin dashboard and write admin settings or
+                      videos to your hosting server. If you move to a new domain,
+                      add the hostname below to Firebase Authentication →
+                      Settings → Authorized domains:
+                    </p>
 
-                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <code className="px-3 py-2 rounded-xl bg-[#0E1117] border border-white/[0.08] text-xs font-mono text-[#E5E7EB] break-all">
+                        {typeof window !== 'undefined'
+                          ? window.location.hostname
+                          : ''}
+                      </code>
+
                       <button
                         type="button"
                         onClick={() => void handleCopyHostname()}
@@ -5137,38 +4211,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                             : 'Copy App Domain'}
                         </span>
                       </button>
-
-                      <button
-                        type="button"
-                        onClick={() => void handleCopyFirestoreRules()}
-                        className="min-h-[38px] px-3 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-xs font-medium text-[#E5E7EB] flex items-center gap-1.5 transition-colors"
-                      >
-                        <Copy className="w-3.5 h-3.5 text-emerald-400" />
-                        <span>
-                          {copiedHelperKey === 'rules'
-                            ? 'firestore.rules Copied!'
-                            : 'Copy firestore.rules'}
-                        </span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => setShowRulesPreview((prev) => !prev)}
-                        className="min-h-[38px] px-3 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-xs font-medium text-[#E5E7EB] transition-colors"
-                      >
-                        {showRulesPreview ? 'Hide Rules' : 'View Rules'}
-                      </button>
                     </div>
-
-                    {showRulesPreview && (
-                      <textarea
-                        readOnly
-                        rows={7}
-                        value={getBundledFirestoreRulesText()}
-                        onFocus={(e) => e.currentTarget.select()}
-                        className="w-full rounded-xl bg-[#0B0D11] border border-white/10 p-2.5 text-[11px] font-mono text-[#E5E7EB]"
-                      />
-                    )}
                   </section>
                 </div>
               )}

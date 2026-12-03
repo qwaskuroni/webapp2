@@ -1,13 +1,8 @@
 import type {ChatMessage, SendMessagePayload} from '../types/chat';
-import type {FirebaseConnectionProfile} from './firebaseConnections';
 import {getAudioUrl} from './mediaStorage';
-
-export const MESSAGE_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 const SESSION_KEY = 'chat_customer_session_id_v1';
 const INSTALL_ID_KEY = 'chat_pwa_install_id_v1';
-const SESSION_PROJECT_PREFIX = 'chat_session_project_v1_';
-const SESSION_PROFILES_PREFIX = 'chat_session_profiles_v1_';
 const CACHE_DB_NAME = 'chat_browser_store_v1';
 const MESSAGES_STORE = 'messages_cache';
 const ARCHIVE_STORE = 'archived_messages_cache';
@@ -153,8 +148,8 @@ export function mirrorSessionIdEverywhere(sessionId: string): void {
 
 /**
  * Recognizes the customer's browser synchronously using localStorage + 1-year Cookie
- * and mirrors the identity into IndexedDB so returning sessions (even 10-13+ hours later
- * or across offline restarts) retain the exact same conversation identity.
+ * and mirrors the identity into IndexedDB so returning sessions retain the exact
+ * same conversation identity indefinitely.
  */
 export function getOrCreateBrowserSessionId(): string {
   requestPersistentBrowserStorage();
@@ -232,31 +227,16 @@ export function getOrCreatePwaInstallId(): string {
   return created;
 }
 
-export function isExpiredTimestamp(
-  timestampMs: number,
-  nowMs = Date.now(),
-): boolean {
-  return (
-    Number.isFinite(timestampMs) &&
-    timestampMs > 0 &&
-    nowMs - timestampMs >= MESSAGE_RETENTION_MS
-  );
+// 24-hour auto-clearing is permanently disabled.
+export function isExpiredTimestamp(_timestampMs: number, _nowMs = Date.now()): boolean {
+  return false;
 }
 
 export function pruneExpiredMessages(
   messages: ChatMessage[],
-  nowMs = Date.now(),
+  _nowMs = Date.now(),
 ): {kept: ChatMessage[]; expired: ChatMessage[]} {
-  const kept: ChatMessage[] = [];
-  const expired: ChatMessage[] = [];
-  for (const msg of messages) {
-    if (isExpiredTimestamp(msg.timestamp, nowMs)) {
-      expired.push(msg);
-    } else {
-      kept.push(msg);
-    }
-  }
-  return {kept, expired};
+  return {kept: messages, expired: []};
 }
 
 function stripEphemeralBlobUrls(messages: ChatMessage[]): ChatMessage[] {
@@ -275,15 +255,14 @@ export async function saveCachedMessages(
   sessionId: string,
   messages: ChatMessage[],
 ): Promise<void> {
-  const {kept} = pruneExpiredMessages(messages);
-  const sanitized = stripEphemeralBlobUrls(kept);
+  const sanitized = stripEphemeralBlobUrls(messages);
   await idbSet(MESSAGES_STORE, sessionId, sanitized);
 
   try {
     if (sanitized.length === 0) {
       window.localStorage.removeItem(`chat_cache_${sessionId}`);
     } else {
-      const compact = sanitized.slice(-150);
+      const compact = sanitized.slice(-200);
       window.localStorage.setItem(
         `chat_cache_${sessionId}`,
         JSON.stringify(compact),
@@ -301,12 +280,12 @@ async function hydrateMessageMediaUrls(
   return Promise.all(
     raw.map(async (msg) => {
       if (msg.audio?.storageId && !msg.audio.url) {
-        const url = (await getAudioUrl(msg.audio.storageId)) ?? '';
+        const localUrl = await getAudioUrl(msg.audio.storageId);
         return {
           ...msg,
           audio: {
             ...msg.audio,
-            url,
+            url: localUrl ?? `/api/media/${encodeURIComponent(msg.audio.storageId)}`,
           },
         };
       }
@@ -337,13 +316,7 @@ export async function loadCachedMessages(
     }
   }
 
-  const list = raw ?? [];
-  const {kept, expired} = pruneExpiredMessages(list);
-  if (expired.length > 0) {
-    await saveCachedMessages(sessionId, kept);
-  }
-
-  return hydrateMessageMediaUrls(kept);
+  return hydrateMessageMediaUrls(raw ?? []);
 }
 
 export async function loadArchivedMessages(
@@ -368,26 +341,7 @@ export async function loadArchivedMessages(
     }
   }
 
-  const list = raw ?? [];
-  const {kept, expired} = pruneExpiredMessages(list);
-  if (expired.length > 0) {
-    const sanitized = stripEphemeralBlobUrls(kept);
-    await idbSet(ARCHIVE_STORE, sessionId, sanitized);
-    try {
-      if (sanitized.length === 0) {
-        window.localStorage.removeItem(`chat_archive_${sessionId}`);
-      } else {
-        window.localStorage.setItem(
-          `chat_archive_${sessionId}`,
-          JSON.stringify(sanitized.slice(-200)),
-        );
-      }
-    } catch {
-      // Ignore storage quota errors
-    }
-  }
-
-  return hydrateMessageMediaUrls(kept);
+  return hydrateMessageMediaUrls(raw ?? []);
 }
 
 export async function appendArchivedMessages(
@@ -407,10 +361,10 @@ export async function appendArchivedMessages(
     byId.set(msg.id, msg);
   }
 
-  const {kept} = pruneExpiredMessages(
-    Array.from(byId.values()).sort((a, b) => a.timestamp - b.timestamp),
+  const sorted = Array.from(byId.values()).sort(
+    (a, b) => a.timestamp - b.timestamp,
   );
-  const merged = stripEphemeralBlobUrls(kept);
+  const merged = stripEphemeralBlobUrls(sorted);
 
   await idbSet(ARCHIVE_STORE, sessionId, merged);
 
@@ -418,7 +372,7 @@ export async function appendArchivedMessages(
     if (merged.length === 0) {
       window.localStorage.removeItem(`chat_archive_${sessionId}`);
     } else {
-      const compact = merged.slice(-200);
+      const compact = merged.slice(-250);
       window.localStorage.setItem(
         `chat_archive_${sessionId}`,
         JSON.stringify(compact),
@@ -427,106 +381,6 @@ export async function appendArchivedMessages(
   } catch {
     // Ignore localStorage quota errors when archived images are stored in IndexedDB
   }
-}
-
-export async function getRecordedSessionProject(
-  sessionId: string,
-): Promise<string | null> {
-  try {
-    const fromLocal = window.localStorage.getItem(
-      `${SESSION_PROJECT_PREFIX}${sessionId}`,
-    );
-    if (fromLocal) return fromLocal;
-  } catch {
-    // Ignore localStorage read failure
-  }
-
-  const fromIdb = await idbGet<string>(
-    META_STORE,
-    `${SESSION_PROJECT_PREFIX}${sessionId}`,
-  );
-  return typeof fromIdb === 'string' && fromIdb ? fromIdb : null;
-}
-
-export async function setRecordedSessionProject(
-  sessionId: string,
-  projectId: string,
-): Promise<void> {
-  if (!projectId) return;
-  try {
-    window.localStorage.setItem(
-      `${SESSION_PROJECT_PREFIX}${sessionId}`,
-      projectId,
-    );
-  } catch {
-    // Ignore localStorage quota errors
-  }
-  await idbSet(META_STORE, `${SESSION_PROJECT_PREFIX}${sessionId}`, projectId);
-}
-
-/**
- * If the active Firebase project changed since this customer last connected,
- * preserve all cached chat messages in the persistent archive before syncing
- * the fresh Firestore stream for the new project.
- */
-export async function syncSessionFirebaseProject(
-  sessionId: string,
-  activeProjectId: string,
-): Promise<void> {
-  if (!activeProjectId) return;
-  const previousProjectId = await getRecordedSessionProject(sessionId);
-  if (previousProjectId && previousProjectId !== activeProjectId) {
-    const previousMessages = await loadCachedMessages(sessionId);
-    if (previousMessages.length > 0) {
-      await appendArchivedMessages(sessionId, previousMessages);
-      await saveCachedMessages(sessionId, []);
-    }
-    await setRecordedSessionProject(sessionId, activeProjectId);
-  }
-}
-
-export async function recordSessionFirebaseConnection(
-  sessionId: string,
-  profile: FirebaseConnectionProfile,
-): Promise<void> {
-  if (!sessionId || !profile?.projectId) return;
-  const key = `${SESSION_PROFILES_PREFIX}${sessionId}`;
-  const existing = await getRecordedSessionFirebaseConnections(sessionId);
-  const dbId = profile.firestoreDatabaseId || '(default)';
-  const idx = existing.findIndex(
-    (p) =>
-      p.projectId === profile.projectId &&
-      (p.firestoreDatabaseId || '(default)') === dbId,
-  );
-  const next =
-    idx >= 0
-      ? existing.map((p, i) => (i === idx ? profile : p))
-      : [...existing, profile];
-  try {
-    window.localStorage.setItem(key, JSON.stringify(next));
-  } catch {
-    // Ignore localStorage quota errors
-  }
-  await idbSet(META_STORE, key, next);
-}
-
-export async function getRecordedSessionFirebaseConnections(
-  sessionId: string,
-): Promise<FirebaseConnectionProfile[]> {
-  const key = `${SESSION_PROFILES_PREFIX}${sessionId}`;
-  try {
-    const lsRaw = window.localStorage.getItem(key);
-    if (lsRaw) {
-      const parsed = JSON.parse(lsRaw);
-      if (Array.isArray(parsed)) {
-        return parsed as FirebaseConnectionProfile[];
-      }
-    }
-  } catch {
-    // Fallback to IndexedDB
-  }
-  const fromIdb = await idbGet<FirebaseConnectionProfile[]>(META_STORE, key);
-  return Array.isArray(fromIdb) ? fromIdb : [];
 }
 
 export async function clearCustomerLocalHistory(
@@ -568,13 +422,7 @@ export async function loadOutboxQueue(
       list = null;
     }
   }
-  const rawList = list ?? [];
-  const now = Date.now();
-  const kept = rawList.filter((item) => !isExpiredTimestamp(item.createdAt, now));
-  if (kept.length !== rawList.length) {
-    await saveOutboxQueue(sessionId, kept);
-  }
-  return kept;
+  return list ?? [];
 }
 
 async function saveOutboxQueue(

@@ -160,8 +160,22 @@ export interface BrandProfile {
   appIconDataUrl: string;
 }
 
+export interface HostingStorageStats {
+  backend: string;
+  runtime: string;
+  retention: string;
+  autoDelete24h: boolean;
+  conversationsCount: number;
+  messagesCount: number;
+  mediaFilesCount: number;
+  totalMediaBytes: number;
+  totalDataBytes: number;
+  galleryCount: number;
+  installsCount: number;
+}
+
 /**
- * Clean messaging service contract backed by Cloud Firestore.
+ * Clean messaging service contract backed by self-hosted server storage.
  */
 export interface MessagingService {
   getCustomerSessionId(): string;
@@ -259,6 +273,7 @@ export interface MessagingService {
   ): Promise<{item: VideoGalleryItem; rulesWarning: string | null}>;
   renameVideoGalleryItem(videoId: string, title: string): Promise<void>;
   deleteVideoGalleryItem(videoId: string): Promise<void>;
+  getHostingStorageStats(): Promise<HostingStorageStats>;
 }
 
 export interface ServerCleanupResult {

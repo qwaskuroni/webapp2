@@ -12,10 +12,7 @@ import {LiveNotificationBanner} from './components/LiveNotificationBanner';
 import {MessageInput} from './components/MessageInput';
 import {MessageList} from './components/MessageList';
 import {OfflineBanner} from './components/OfflineBanner';
-import {
-  performFullSystemRefresh,
-  triggerActiveConnectionSyncCheck,
-} from './config/firebase';
+import {performFullSystemRefresh} from './config/firebase';
 import {useChat} from './hooks/useChat';
 import {useLiveNotifications} from './hooks/useLiveNotifications';
 import {useOnlineStatus} from './hooks/useOnlineStatus';
@@ -30,6 +27,24 @@ import {
   resolveSiteNotificationImage,
   resolveSiteNotificationTitle,
 } from './utils/liveNotifications';
+
+function isAdminRouteUrl(): boolean {
+  if (typeof window === 'undefined') return false;
+  const normalizedPath = window.location.pathname
+    .replace(/\/+$/, '')
+    .toLowerCase();
+  const normalizedHash = window.location.hash
+    .replace(/^#/, '')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+  const hostname = window.location.hostname.toLowerCase();
+  return (
+    normalizedPath === '/admin' ||
+    normalizedHash === '/admin' ||
+    normalizedHash === 'admin' ||
+    hostname.startsWith('admin.')
+  );
+}
 
 export default function App() {
   const {
@@ -51,7 +66,9 @@ export default function App() {
     triggerInstall,
     requestInstall,
   } = usePWAInstall();
-  const [isAdminOpen, setIsAdminOpen] = useState(false);
+  const [isAdminOpen, setIsAdminOpen] = useState<boolean>(() =>
+    isAdminRouteUrl(),
+  );
   const [brandProfile, setBrandProfile] = useState<BrandProfile>({
     displayName: '',
     appName: '',
@@ -86,24 +103,40 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const onFocusOrVisible = () => {
-      if (document.visibilityState === 'visible') {
-        triggerActiveConnectionSyncCheck();
-      }
+    const syncRoute = () => {
+      setIsAdminOpen(isAdminRouteUrl());
     };
-    window.addEventListener('focus', onFocusOrVisible);
-    document.addEventListener('visibilitychange', onFocusOrVisible);
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        triggerActiveConnectionSyncCheck();
-      }
-    }, 45_000);
+    window.addEventListener('popstate', syncRoute);
+    window.addEventListener('hashchange', syncRoute);
     return () => {
-      window.removeEventListener('focus', onFocusOrVisible);
-      document.removeEventListener('visibilitychange', onFocusOrVisible);
-      window.clearInterval(timer);
+      window.removeEventListener('popstate', syncRoute);
+      window.removeEventListener('hashchange', syncRoute);
     };
   }, []);
+
+  const handleCloseAdmin = () => {
+    setIsAdminOpen(false);
+    if (typeof window !== 'undefined') {
+      const normalizedPath = window.location.pathname
+        .replace(/\/+$/, '')
+        .toLowerCase();
+      const normalizedHash = window.location.hash
+        .replace(/^#/, '')
+        .replace(/\/+$/, '')
+        .toLowerCase();
+      if (
+        normalizedPath === '/admin' ||
+        normalizedHash === '/admin' ||
+        normalizedHash === 'admin'
+      ) {
+        try {
+          window.history.pushState(null, '', '/');
+        } catch {
+          // Ignore history push errors
+        }
+      }
+    }
+  };
 
   const {
     showPermissionDialog,
@@ -142,7 +175,6 @@ export default function App() {
             canInstall={!isInstalled}
             onInstallApp={() => void requestInstall()}
             onRefreshSystem={performFullSystemRefresh}
-            onOpenAdmin={() => setIsAdminOpen(true)}
           />
 
           <OfflineBanner isOnline={isOnline} />
@@ -186,7 +218,7 @@ export default function App() {
               isOnline={isOnline}
               isInstalled={isInstalled}
               brandProfile={brandProfile}
-              onClose={() => setIsAdminOpen(false)}
+              onClose={handleCloseAdmin}
             />
           )}
         </AnimatePresence>

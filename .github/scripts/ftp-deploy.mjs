@@ -176,7 +176,7 @@ set ftp:list-options -a
 set net:max-retries 3
 set net:timeout 25
 open -u "${escapeLftp(username)}","${escapeLftp(password)}" "${escapeLftp(server)}"
-${cdBlock}mirror --reverse --no-perms --verbose --parallel=2 --exclude-glob "assets/" --exclude-glob "assets/**" --exclude-glob ".git*" "./dist" "."
+${cdBlock}mirror --reverse --no-perms --verbose --parallel=2 --exclude-glob "assets/" --exclude-glob "assets/**" --exclude-glob "api/data/" --exclude-glob "api/data/**" --exclude-glob ".git*" "./dist" "."
 ${assetsBlock}${forceUploadLines}
 bye
 `;

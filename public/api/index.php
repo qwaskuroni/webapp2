@@ -1,0 +1,1346 @@
+<?php
+declare(strict_types=1);
+
+/**
+ * Self-hosted PHP API & Media Storage Backend for Shared Hosting (public_html/api/index.php).
+ * Stores all conversations, messages, auto-replies, branding, video gallery,
+ * PWA install stats, audio voice notes, and video files directly on hosting disk.
+ * 24-hour auto-deletion is permanently disabled.
+ */
+
+const ADMIN_EMAIL = 'waskuroni59@gmail.com';
+const FIREBASE_WEB_API_KEY = 'AIzaSyAZKKXfXvvhdjyWJgun8HMbTCUOREHGhNU';
+const DATA_DIR = __DIR__ . '/data';
+const MEDIA_DIR = DATA_DIR . '/media';
+const CONV_DIR = DATA_DIR . '/conversations';
+const SEQ_DIR = DATA_DIR . '/sequences';
+const TOKEN_CACHE_FILE = DATA_DIR . '/.token_cache.json';
+
+const VALID_SEQUENCES = [
+    'welcome',
+    'secondReply',
+    'thirdReply',
+    'fourthReply',
+    'afterCall',
+    'repeatCall',
+    'codePrompt',
+    'postCodeReply',
+];
+
+function ensureStorageDirs(): void
+{
+    foreach ([DATA_DIR, MEDIA_DIR, CONV_DIR, SEQ_DIR] as $dir) {
+        if (!is_dir($dir)) {
+            @mkdir($dir, 0755, true);
+        }
+    }
+
+    $htaccessPath = DATA_DIR . '/.htaccess';
+    if (!file_exists($htaccessPath)) {
+        @file_put_contents(
+            $htaccessPath,
+            "<IfModule mod_authz_core.c>\n  Require all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\n  Order allow,deny\n  Deny from all\n</IfModule>\n"
+        );
+    }
+
+    $guardPhp = DATA_DIR . '/index.php';
+    if (!file_exists($guardPhp)) {
+        @file_put_contents($guardPhp, "<?php http_response_code(403); exit;\n");
+    }
+}
+
+function sendJson(int $status, array $payload): void
+{
+    http_response_code($status);
+    header('Content-Type: application/json; charset=utf-8');
+    header('Cache-Control: no-store, no-cache, must-revalidate');
+    echo json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+function isValidId(string $id): bool
+{
+    return (bool) preg_match('/^[a-zA-Z0-9_-]{1,128}$/', $id);
+}
+
+function isValidSessionId(string $id): bool
+{
+    return (bool) preg_match('/^[a-zA-Z0-9_-]{16,64}$/', $id);
+}
+
+function nowMs(): int
+{
+    return (int) round(microtime(true) * 1000);
+}
+
+function readJsonFile(string $path, $default = null)
+{
+    if (!is_file($path)) {
+        return $default;
+    }
+    $fp = @fopen($path, 'rb');
+    if (!$fp) {
+        return $default;
+    }
+    @flock($fp, LOCK_SH);
+    $raw = stream_get_contents($fp);
+    @flock($fp, LOCK_UN);
+    @fclose($fp);
+    if (!is_string($raw) || $raw === '') {
+        return $default;
+    }
+    $decoded = json_decode($raw, true);
+    return is_array($decoded) ? $decoded : $default;
+}
+
+function writeJsonFile(string $path, array $data): bool
+{
+    $dir = dirname($path);
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0755, true);
+    }
+    $encoded = json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT);
+    if ($encoded === false) {
+        return false;
+    }
+    $tmp = $path . '.tmp.' . bin2hex(random_bytes(4));
+    $fp = @fopen($tmp, 'wb');
+    if (!$fp) {
+        return false;
+    }
+    @flock($fp, LOCK_EX);
+    fwrite($fp, $encoded);
+    fflush($fp);
+    @flock($fp, LOCK_UN);
+    fclose($fp);
+    if (!@rename($tmp, $path)) {
+        @unlink($tmp);
+        return @file_put_contents($path, $encoded, LOCK_EX) !== false;
+    }
+    return true;
+}
+
+function withFileLock(string $lockName, callable $fn)
+{
+    $lockPath = DATA_DIR . '/.' . preg_replace('/[^a-zA-Z0-9_-]/', '_', $lockName) . '.lock';
+    $fp = @fopen($lockPath, 'c+b');
+    if (!$fp) {
+        return $fn();
+    }
+    @flock($fp, LOCK_EX);
+    try {
+        return $fn();
+    } finally {
+        @flock($fp, LOCK_UN);
+        @fclose($fp);
+    }
+}
+
+function readJsonBody(): array
+{
+    $raw = file_get_contents('php://input');
+    if (!is_string($raw) || trim($raw) === '') {
+        return [];
+    }
+    $decoded = json_decode($raw, true);
+    return is_array($decoded) ? $decoded : [];
+}
+
+function extractBearerToken(): string
+{
+    $candidates = [];
+    if (!empty($_SERVER['HTTP_X_ADMIN_TOKEN'])) {
+        $candidates[] = (string) $_SERVER['HTTP_X_ADMIN_TOKEN'];
+    }
+    if (!empty($_SERVER['HTTP_AUTHORIZATION'])) {
+        $candidates[] = (string) $_SERVER['HTTP_AUTHORIZATION'];
+    }
+    if (!empty($_SERVER['REDIRECT_HTTP_AUTHORIZATION'])) {
+        $candidates[] = (string) $_SERVER['REDIRECT_HTTP_AUTHORIZATION'];
+    }
+    if (function_exists('getallheaders')) {
+        $headers = getallheaders();
+        if (is_array($headers)) {
+            foreach ($headers as $k => $v) {
+                $lk = strtolower((string) $k);
+                if ($lk === 'authorization' || $lk === 'x-admin-token') {
+                    $candidates[] = (string) $v;
+                }
+            }
+        }
+    }
+
+    foreach ($candidates as $val) {
+        $trimmed = trim($val);
+        if ($trimmed === '') {
+            continue;
+        }
+        if (stripos($trimmed, 'Bearer ') === 0) {
+            return trim(substr($trimmed, 7));
+        }
+        return $trimmed;
+    }
+    return '';
+}
+
+function decodeJwtPayload(string $jwt): ?array
+{
+    $parts = explode('.', $jwt);
+    if (count($parts) !== 3) {
+        return null;
+    }
+    $b64 = strtr($parts[1], '-_', '+/');
+    $pad = strlen($b64) % 4;
+    if ($pad > 0) {
+        $b64 .= str_repeat('=', 4 - $pad);
+    }
+    $json = base64_decode($b64, true);
+    if ($json === false) {
+        return null;
+    }
+    $data = json_decode($json, true);
+    return is_array($data) ? $data : null;
+}
+
+function httpPostJson(string $url, array $body): ?array
+{
+    $encoded = json_encode($body);
+    if ($encoded === false) {
+        return null;
+    }
+
+    if (function_exists('curl_init')) {
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [
+            CURLOPT_POST => true,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
+            CURLOPT_POSTFIELDS => $encoded,
+            CURLOPT_TIMEOUT => 12,
+        ]);
+        $res = curl_exec($ch);
+        $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+        if (is_string($res) && $code >= 200 && $code < 300) {
+            $decoded = json_decode($res, true);
+            return is_array($decoded) ? $decoded : null;
+        }
+        return null;
+    }
+
+    $ctx = stream_context_create([
+        'http' => [
+            'method' => 'POST',
+            'header' => "Content-Type: application/json\r\n",
+            'content' => $encoded,
+            'timeout' => 12,
+        ],
+    ]);
+    $res = @file_get_contents($url, false, $ctx);
+    if (!is_string($res) || $res === '') {
+        return null;
+    }
+    $decoded = json_decode($res, true);
+    return is_array($decoded) ? $decoded : null;
+}
+
+function requireAdmin(): void
+{
+    $token = extractBearerToken();
+    if ($token === '') {
+        sendJson(401, ['error' => 'Missing admin authorization token.']);
+    }
+
+    $tokenHash = hash('sha256', $token);
+    $now = time();
+    $cache = readJsonFile(TOKEN_CACHE_FILE, []);
+    if (isset($cache[$tokenHash]) && is_array($cache[$tokenHash])) {
+        $entry = $cache[$tokenHash];
+        if (
+            isset($entry['exp'], $entry['email']) &&
+            (int) $entry['exp'] > $now &&
+            strtolower((string) $entry['email']) === strtolower(ADMIN_EMAIL)
+        ) {
+            return;
+        }
+    }
+
+    $url = 'https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=' . urlencode(FIREBASE_WEB_API_KEY);
+    $lookup = httpPostJson($url, ['idToken' => $token]);
+    if (!$lookup || empty($lookup['users']) || !is_array($lookup['users'])) {
+        sendJson(401, ['error' => 'Invalid or expired admin session. Please sign in again.']);
+    }
+
+    $user = $lookup['users'][0] ?? [];
+    $email = strtolower((string) ($user['email'] ?? ''));
+    $verified = !empty($user['emailVerified']);
+    if ($email !== strtolower(ADMIN_EMAIL) || !$verified) {
+        sendJson(403, ['error' => 'Signed-in account is not authorized as admin.']);
+    }
+
+    $jwtPayload = decodeJwtPayload($token);
+    $jwtExp = isset($jwtPayload['exp']) ? (int) $jwtPayload['exp'] : ($now + 300);
+    $cacheExp = min($jwtExp, $now + 300);
+
+    withFileLock('token_cache', function () use ($tokenHash, $email, $cacheExp, $now) {
+        $latest = readJsonFile(TOKEN_CACHE_FILE, []);
+        $cleaned = [];
+        foreach ($latest as $k => $v) {
+            if (is_array($v) && isset($v['exp']) && (int) $v['exp'] > $now) {
+                $cleaned[$k] = $v;
+            }
+        }
+        $cleaned[$tokenHash] = ['email' => $email, 'exp' => $cacheExp];
+        writeJsonFile(TOKEN_CACHE_FILE, $cleaned);
+    });
+}
+
+function defaultBranding(): array
+{
+    return [
+        'displayName' => '',
+        'appName' => '',
+        'logoDataUrl' => '',
+        'appIconDataUrl' => '',
+        'updatedAt' => nowMs(),
+    ];
+}
+
+function defaultWelcomeCall(): array
+{
+    return [
+        'enabled' => true,
+        'videoId' => '',
+        'videoFileName' => '',
+        'videoMimeType' => 'video/mp4',
+        'videoDurationSec' => 0,
+        'callDurationSec' => 30,
+        'ringDurationSec' => 5,
+        'updatedAt' => nowMs(),
+    ];
+}
+
+function defaultSequence(): array
+{
+    return [
+        'enabled' => true,
+        'messages' => [],
+        'updatedAt' => nowMs(),
+    ];
+}
+
+function createInitialConversation(string $sessionId): array
+{
+    $now = nowMs();
+    return [
+        'summary' => [
+            'sessionId' => $sessionId,
+            'customerLabel' => 'Customer ' . strtoupper(substr($sessionId, -4)),
+            'lastMessageText' => '',
+            'lastSender' => 'customer',
+            'messageCount' => 0,
+            'unreadByAdmin' => 0,
+            'welcomeSent' => false,
+            'secondReplySent' => false,
+            'thirdReplySent' => false,
+            'fourthReplySent' => false,
+            'welcomeCallUsed' => false,
+            'codePromptSent' => false,
+            'postCodeReplySent' => false,
+            'submittedCode' => '',
+            'codeStatus' => 'none',
+            'customCallVideoId' => '',
+            'customCallVideoFileName' => '',
+            'customCallVideoMimeType' => 'video/mp4',
+            'customCallDurationMin' => 0,
+            'customCallUsed' => false,
+            'updatedAt' => $now,
+        ],
+        'messages' => [],
+    ];
+}
+
+function convFilePath(string $sessionId): string
+{
+    return CONV_DIR . '/' . $sessionId . '.json';
+}
+
+function loadConversation(string $sessionId): ?array
+{
+    $data = readJsonFile(convFilePath($sessionId), null);
+    if (!is_array($data) || empty($data['summary'])) {
+        return null;
+    }
+    if (!isset($data['messages']) || !is_array($data['messages'])) {
+        $data['messages'] = [];
+    }
+    return $data;
+}
+
+function deleteMediaFiles(string $mediaId): void
+{
+    if (!isValidId($mediaId)) {
+        return;
+    }
+    foreach ([
+        MEDIA_DIR . '/' . $mediaId,
+        MEDIA_DIR . '/' . $mediaId . '.meta.json',
+        MEDIA_DIR . '/' . $mediaId . '.part',
+    ] as $path) {
+        if (is_file($path)) {
+            @unlink($path);
+        }
+    }
+}
+
+function formatCallSummaryText(string $callType, int $durationSec, string $outcome): string
+{
+    $label = $callType === 'video' ? 'Video call' : 'Voice call';
+    if ($outcome === 'missed') {
+        return 'Missed ' . ($callType === 'video' ? 'video' : 'voice') . ' call';
+    }
+    if ($outcome === 'cancelled' || $durationSec <= 0) {
+        return $label . ' · Cancelled';
+    }
+    $safe = max(1, $durationSec);
+    $mins = (int) floor($safe / 60);
+    $secs = $safe % 60;
+    if ($mins > 0 && $secs > 0) {
+        return "{$label} · {$mins} min {$secs} sec";
+    }
+    if ($mins > 0) {
+        return "{$label} · {$mins} min";
+    }
+    return "{$label} · {$secs} sec";
+}
+
+function serveMediaFile(string $mediaId, bool $isHead): void
+{
+    if (!isValidId($mediaId)) {
+        sendJson(400, ['error' => 'Invalid media ID.']);
+    }
+    $filePath = MEDIA_DIR . '/' . $mediaId;
+    if (!is_file($filePath)) {
+        sendJson(404, ['error' => 'Media file not found.']);
+    }
+
+    $meta = readJsonFile(MEDIA_DIR . '/' . $mediaId . '.meta.json', []);
+    $mimeType = is_string($meta['mimeType'] ?? null) && $meta['mimeType'] !== ''
+        ? $meta['mimeType']
+        : 'application/octet-stream';
+    $fileSize = (int) filesize($filePath);
+
+    header('Accept-Ranges: bytes');
+    header('Content-Type: ' . $mimeType);
+    header('Cache-Control: public, max-age=31536000, immutable');
+
+    if ($fileSize === 0) {
+        header('Content-Length: 0');
+        http_response_code(200);
+        exit;
+    }
+
+    $rangeHeader = $_SERVER['HTTP_RANGE'] ?? '';
+    $start = 0;
+    $end = $fileSize - 1;
+    $status = 200;
+
+    if (is_string($rangeHeader) && preg_match('/bytes=(\d*)-(\d*)/i', $rangeHeader, $m)) {
+        $reqStart = $m[1] !== '' ? (int) $m[1] : null;
+        $reqEnd = $m[2] !== '' ? (int) $m[2] : null;
+
+        if ($reqStart === null && $reqEnd !== null) {
+            $start = max(0, $fileSize - $reqEnd);
+            $end = $fileSize - 1;
+        } else {
+            $start = $reqStart ?? 0;
+            $end = $reqEnd !== null ? min($fileSize - 1, $reqEnd) : ($fileSize - 1);
+        }
+
+        if ($start > $end || $start >= $fileSize) {
+            header("Content-Range: bytes */{$fileSize}");
+            http_response_code(416);
+            exit;
+        }
+        $status = 206;
+        header("Content-Range: bytes {$start}-{$end}/{$fileSize}");
+    }
+
+    $length = $end - $start + 1;
+    header('Content-Length: ' . $length);
+    http_response_code($status);
+
+    if ($isHead) {
+        exit;
+    }
+
+    $fp = @fopen($filePath, 'rb');
+    if (!$fp) {
+        exit;
+    }
+    @set_time_limit(0);
+    fseek($fp, $start);
+    $remaining = $length;
+    $chunkSize = 65536;
+    while ($remaining > 0 && !feof($fp) && !connection_aborted()) {
+        $readLen = min($chunkSize, $remaining);
+        $buf = fread($fp, $readLen);
+        if ($buf === false || $buf === '') {
+            break;
+        }
+        echo $buf;
+        $remaining -= strlen($buf);
+    }
+    fclose($fp);
+    exit;
+}
+
+ensureStorageDirs();
+
+$method = strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET');
+$rawUri = $_SERVER['REQUEST_URI'] ?? '/';
+$pathOnly = parse_url($rawUri, PHP_URL_PATH) ?: '/';
+$apiPos = strpos($pathOnly, '/api');
+$route = $apiPos !== false ? substr($pathOnly, $apiPos + 4) : $pathOnly;
+$route = '/' . ltrim($route, '/');
+if ($route !== '/') {
+    $route = rtrim($route, '/');
+}
+
+// 1. Storage status
+if ($method === 'GET' && ($route === '/storage-status' || $route === '/health')) {
+    sendJson(200, [
+        'ok' => true,
+        'backend' => 'hosting',
+        'runtime' => 'php',
+        'retention' => 'unlimited',
+        'autoDelete24h' => false,
+    ]);
+}
+
+// 2. Branding
+if ($method === 'GET' && $route === '/settings/branding') {
+    $branding = readJsonFile(DATA_DIR . '/branding.json', defaultBranding());
+    sendJson(200, $branding);
+}
+
+if ($method === 'PUT' && $route === '/admin/settings/branding') {
+    requireAdmin();
+    $body = readJsonBody();
+    $saved = [
+        'displayName' => mb_substr(trim((string) ($body['displayName'] ?? '')), 0, 64),
+        'appName' => mb_substr(trim((string) ($body['appName'] ?? '')), 0, 64),
+        'logoDataUrl' => trim((string) ($body['logoDataUrl'] ?? '')),
+        'appIconDataUrl' => trim((string) ($body['appIconDataUrl'] ?? '')),
+        'updatedAt' => nowMs(),
+    ];
+    writeJsonFile(DATA_DIR . '/branding.json', $saved);
+    sendJson(200, $saved);
+}
+
+// 3. Welcome call config
+if ($method === 'GET' && $route === '/settings/welcome-call') {
+    $cfg = readJsonFile(DATA_DIR . '/welcome_call.json', defaultWelcomeCall());
+    sendJson(200, $cfg);
+}
+
+if ($method === 'PUT' && $route === '/admin/settings/welcome-call') {
+    requireAdmin();
+    $body = readJsonBody();
+    $saved = [
+        'enabled' => (bool) ($body['enabled'] ?? true),
+        'videoId' => mb_substr(trim((string) ($body['videoId'] ?? '')), 0, 128),
+        'videoFileName' => mb_substr(trim((string) ($body['videoFileName'] ?? '')), 0, 200),
+        'videoMimeType' => mb_substr(trim((string) ($body['videoMimeType'] ?? 'video/mp4')) ?: 'video/mp4', 0, 100),
+        'videoDurationSec' => max(0, min(3600, (int) round((float) ($body['videoDurationSec'] ?? 0)))),
+        'callDurationSec' => max(5, min(300, (int) round((float) ($body['callDurationSec'] ?? 30)))),
+        'ringDurationSec' => max(1, min(30, (int) round((float) ($body['ringDurationSec'] ?? 5)))),
+        'updatedAt' => nowMs(),
+    ];
+    writeJsonFile(DATA_DIR . '/welcome_call.json', $saved);
+    sendJson(200, $saved);
+}
+
+// 4. Auto-reply sequences
+if (preg_match('#^/settings/sequences/([a-zA-Z0-9_-]+)$#', $route, $m) && $method === 'GET') {
+    $key = $m[1];
+    if (!in_array($key, VALID_SEQUENCES, true)) {
+        sendJson(404, ['error' => 'Invalid sequence key.']);
+    }
+    $seq = readJsonFile(SEQ_DIR . '/' . $key . '.json', defaultSequence());
+    sendJson(200, $seq);
+}
+
+if (preg_match('#^/admin/settings/sequences/([a-zA-Z0-9_-]+)$#', $route, $m) && $method === 'PUT') {
+    requireAdmin();
+    $key = $m[1];
+    if (!in_array($key, VALID_SEQUENCES, true)) {
+        sendJson(404, ['error' => 'Invalid sequence key.']);
+    }
+    $body = readJsonBody();
+    $rawMsgs = is_array($body['messages'] ?? null) ? $body['messages'] : [];
+    $cleanMsgs = [];
+    foreach ($rawMsgs as $item) {
+        if (!is_array($item)) {
+            continue;
+        }
+        $id = isValidId((string) ($item['id'] ?? ''))
+            ? (string) $item['id']
+            : ('item_' . bin2hex(random_bytes(6)));
+        $type = ($item['type'] ?? 'text') === 'audio' ? 'audio' : 'text';
+        $entry = [
+            'id' => $id,
+            'type' => $type,
+            'text' => mb_substr((string) ($item['text'] ?? ''), 0, 4000),
+        ];
+        if ($type === 'audio' && is_array($item['audio'] ?? null)) {
+            $a = $item['audio'];
+            $entry['audio'] = [
+                'storageId' => mb_substr(trim((string) ($a['storageId'] ?? '')), 0, 128),
+                'fileName' => mb_substr(trim((string) ($a['fileName'] ?? 'audio.mp3')), 0, 200),
+                'mimeType' => mb_substr(trim((string) ($a['mimeType'] ?? 'audio/mpeg')), 0, 100),
+                'durationSec' => max(0, min(3600, (int) round((float) ($a['durationSec'] ?? 0)))),
+            ];
+        }
+        $cleanMsgs[] = $entry;
+    }
+
+    $saved = [
+        'enabled' => (bool) ($body['enabled'] ?? true),
+        'messages' => $cleanMsgs,
+        'updatedAt' => nowMs(),
+    ];
+    writeJsonFile(SEQ_DIR . '/' . $key . '.json', $saved);
+    sendJson(200, $saved);
+}
+
+// 5. PWA install analytics
+if ($method === 'POST' && $route === '/pwa-installs') {
+    $body = readJsonBody();
+    $installId = trim((string) ($body['installId'] ?? ''));
+    if (!isValidSessionId($installId)) {
+        sendJson(400, ['error' => 'Invalid installId.']);
+    }
+    $platform = in_array($body['platform'] ?? '', ['android-chrome', 'ios-safari', 'ios-other', 'other'], true)
+        ? (string) $body['platform']
+        : 'other';
+    $source = ($body['source'] ?? '') === 'standalone-launch' ? 'standalone-launch' : 'appinstalled';
+
+    $result = withFileLock('pwa_installs', function () use ($installId, $platform, $source) {
+        $file = DATA_DIR . '/pwa_installs.json';
+        $all = readJsonFile($file, []);
+        $now = nowMs();
+        $existing = $all[$installId] ?? null;
+        if (is_array($existing)) {
+            if ($source === 'standalone-launch' && ($existing['source'] ?? '') !== 'standalone-launch') {
+                $existing['source'] = 'standalone-launch';
+                $existing['platform'] = $platform;
+                $existing['updatedAt'] = $now;
+                $all[$installId] = $existing;
+                writeJsonFile($file, $all);
+            }
+            return $all[$installId];
+        }
+        $record = [
+            'installId' => $installId,
+            'platform' => $platform,
+            'source' => $source,
+            'createdAt' => $now,
+            'updatedAt' => $now,
+        ];
+        $all[$installId] = $record;
+        writeJsonFile($file, $all);
+        return $record;
+    });
+
+    sendJson(200, ['ok' => true, 'record' => $result]);
+}
+
+if ($method === 'GET' && $route === '/admin/pwa-installs') {
+    requireAdmin();
+    $all = readJsonFile(DATA_DIR . '/pwa_installs.json', []);
+    $items = array_values(array_filter($all, 'is_array'));
+    usort($items, static fn($a, $b) => ((int) ($b['updatedAt'] ?? 0)) <=> ((int) ($a['updatedAt'] ?? 0)));
+    sendJson(200, ['installs' => $items]);
+}
+
+// 6. Video gallery
+if ($method === 'GET' && $route === '/admin/video-gallery') {
+    requireAdmin();
+    $all = readJsonFile(DATA_DIR . '/video_gallery.json', []);
+    $items = array_values(array_filter($all, 'is_array'));
+    usort($items, static fn($a, $b) => ((int) ($b['updatedAt'] ?? 0)) <=> ((int) ($a['updatedAt'] ?? 0)));
+    sendJson(200, ['items' => $items]);
+}
+
+if ($method === 'POST' && $route === '/admin/video-gallery') {
+    requireAdmin();
+    $body = readJsonBody();
+    $videoId = trim((string) ($body['videoId'] ?? ''));
+    if (!isValidId($videoId)) {
+        sendJson(400, ['error' => 'Invalid videoId.']);
+    }
+    $fileName = mb_substr(trim((string) ($body['fileName'] ?? 'video.mp4')) ?: 'video.mp4', 0, 200);
+    $rawTitle = trim((string) ($body['title'] ?? ''));
+    if ($rawTitle === '') {
+        $rawTitle = preg_replace('/\.[^.]+$/', '', $fileName) ?: 'Saved Video';
+    }
+    $title = mb_substr($rawTitle, 0, 120);
+    $mimeType = mb_substr(trim((string) ($body['mimeType'] ?? 'video/mp4')) ?: 'video/mp4', 0, 100);
+    $durationSec = max(0, min(3600, (int) round((float) ($body['durationSec'] ?? 0))));
+    $sizeBytes = max(0, (int) round((float) ($body['sizeBytes'] ?? 0)));
+    $thumbnailDataUrl = is_string($body['thumbnailDataUrl'] ?? null) ? $body['thumbnailDataUrl'] : '';
+
+    $savedItem = withFileLock('video_gallery', function () use (
+        $videoId,
+        $title,
+        $fileName,
+        $mimeType,
+        $durationSec,
+        $sizeBytes,
+        $thumbnailDataUrl
+    ) {
+        $file = DATA_DIR . '/video_gallery.json';
+        $all = readJsonFile($file, []);
+        $now = nowMs();
+        $prev = is_array($all[$videoId] ?? null) ? $all[$videoId] : null;
+        $item = [
+            'videoId' => $videoId,
+            'title' => $title,
+            'fileName' => $fileName,
+            'mimeType' => $mimeType,
+            'durationSec' => $durationSec,
+            'sizeBytes' => $sizeBytes,
+            'createdAt' => (int) ($prev['createdAt'] ?? $now),
+            'updatedAt' => $now,
+        ];
+        if ($thumbnailDataUrl !== '') {
+            $item['thumbnailDataUrl'] = $thumbnailDataUrl;
+        } elseif (!empty($prev['thumbnailDataUrl'])) {
+            $item['thumbnailDataUrl'] = $prev['thumbnailDataUrl'];
+        }
+        $all[$videoId] = $item;
+        writeJsonFile($file, $all);
+        return $item;
+    });
+
+    sendJson(200, ['item' => $savedItem]);
+}
+
+if (preg_match('#^/admin/video-gallery/([a-zA-Z0-9_-]+)$#', $route, $m)) {
+    $videoId = $m[1];
+    if (!isValidId($videoId)) {
+        sendJson(400, ['error' => 'Invalid videoId.']);
+    }
+
+    if ($method === 'PATCH') {
+        requireAdmin();
+        $body = readJsonBody();
+        $title = mb_substr(trim((string) ($body['title'] ?? '')), 0, 120);
+        if ($title === '') {
+            sendJson(400, ['error' => 'Title is required.']);
+        }
+        withFileLock('video_gallery', function () use ($videoId, $title) {
+            $file = DATA_DIR . '/video_gallery.json';
+            $all = readJsonFile($file, []);
+            if (is_array($all[$videoId] ?? null)) {
+                $all[$videoId]['title'] = $title;
+                $all[$videoId]['updatedAt'] = nowMs();
+                writeJsonFile($file, $all);
+            }
+        });
+        sendJson(200, ['ok' => true]);
+    }
+
+    if ($method === 'DELETE') {
+        requireAdmin();
+        withFileLock('video_gallery', function () use ($videoId) {
+            $file = DATA_DIR . '/video_gallery.json';
+            $all = readJsonFile($file, []);
+            unset($all[$videoId]);
+            writeJsonFile($file, $all);
+        });
+        deleteMediaFiles($videoId);
+        sendJson(200, ['ok' => true]);
+    }
+}
+
+// 7. Chunked binary media upload & HTTP Range streaming
+if ($method === 'POST' && $route === '/media/upload-chunk') {
+    $mediaId = trim((string) ($_GET['id'] ?? $_SERVER['HTTP_X_MEDIA_ID'] ?? ''));
+    $index = (int) ($_GET['index'] ?? $_SERVER['HTTP_X_CHUNK_INDEX'] ?? 0);
+    $totalChunks = (int) ($_GET['totalChunks'] ?? $_SERVER['HTTP_X_TOTAL_CHUNKS'] ?? 1);
+    $mimeType = mb_substr(trim((string) ($_GET['mimeType'] ?? $_SERVER['HTTP_X_MIME_TYPE'] ?? 'application/octet-stream')), 0, 100);
+    $fileName = mb_substr(trim((string) ($_GET['fileName'] ?? $_SERVER['HTTP_X_FILE_NAME'] ?? '')), 0, 200);
+
+    if (!isValidId($mediaId) || strlen($mediaId) < 4) {
+        sendJson(400, ['error' => 'Invalid media ID.']);
+    }
+    $isCustomerVoice = (bool) preg_match('/^voice_[a-zA-Z0-9_-]{6,120}$/', $mediaId);
+    if (!$isCustomerVoice) {
+        requireAdmin();
+    }
+    if ($totalChunks < 1 || $totalChunks > 160 || $index < 0 || $index >= $totalChunks) {
+        sendJson(400, ['error' => 'Invalid chunk parameters.']);
+    }
+
+    $rawChunk = file_get_contents('php://input');
+    if ($rawChunk === false) {
+        sendJson(400, ['error' => 'Failed to read upload chunk.']);
+    }
+    if (strlen($rawChunk) > 2 * 1024 * 1024) {
+        sendJson(413, ['error' => 'Chunk exceeds 2 MB limit.']);
+    }
+
+    $partPath = MEDIA_DIR . '/' . $mediaId . '.part';
+    $finalPath = MEDIA_DIR . '/' . $mediaId;
+
+    $mode = $index === 0 ? 'wb' : 'ab';
+    $fp = @fopen($partPath, $mode);
+    if (!$fp) {
+        sendJson(500, ['error' => 'Could not write media file on hosting server.']);
+    }
+    @flock($fp, LOCK_EX);
+    fwrite($fp, $rawChunk);
+    fflush($fp);
+    @flock($fp, LOCK_UN);
+    fclose($fp);
+
+    if ($index === $totalChunks - 1) {
+        if (!@rename($partPath, $finalPath)) {
+            @copy($partPath, $finalPath);
+            @unlink($partPath);
+        }
+        $sizeBytes = is_file($finalPath) ? (int) filesize($finalPath) : 0;
+        writeJsonFile(MEDIA_DIR . '/' . $mediaId . '.meta.json', [
+            'id' => $mediaId,
+            'mimeType' => $mimeType ?: 'application/octet-stream',
+            'fileName' => $fileName,
+            'sizeBytes' => $sizeBytes,
+            'createdAt' => nowMs(),
+        ]);
+        sendJson(200, [
+            'ok' => true,
+            'completed' => true,
+            'id' => $mediaId,
+            'url' => '/api/media/' . $mediaId,
+            'sizeBytes' => $sizeBytes,
+        ]);
+    }
+
+    sendJson(200, [
+        'ok' => true,
+        'completed' => false,
+        'index' => $index,
+    ]);
+}
+
+if (preg_match('#^/media/([a-zA-Z0-9_-]+)$#', $route, $m)) {
+    $mediaId = $m[1];
+    if ($method === 'GET') {
+        serveMediaFile($mediaId, false);
+    }
+    if ($method === 'HEAD') {
+        serveMediaFile($mediaId, true);
+    }
+}
+
+if (preg_match('#^/admin/media/([a-zA-Z0-9_-]+)$#', $route, $m) && $method === 'DELETE') {
+    requireAdmin();
+    deleteMediaFiles($m[1]);
+    sendJson(200, ['ok' => true]);
+}
+
+// 8. Customer conversation & messages (Unlimited retention — NO 24h auto-delete)
+if (preg_match('#^/conversations/([a-zA-Z0-9_-]+)$#', $route, $m) && $method === 'GET') {
+    $sessionId = $m[1];
+    if (!isValidSessionId($sessionId)) {
+        sendJson(400, ['error' => 'Invalid session ID.']);
+    }
+    $conv = loadConversation($sessionId);
+    if (!$conv) {
+        sendJson(200, ['conversation' => null, 'messages' => []]);
+    }
+    sendJson(200, [
+        'conversation' => $conv['summary'],
+        'messages' => $conv['messages'],
+    ]);
+}
+
+if (preg_match('#^/conversations/([a-zA-Z0-9_-]+)/messages$#', $route, $m) && $method === 'POST') {
+    $sessionId = $m[1];
+    if (!isValidSessionId($sessionId)) {
+        sendJson(400, ['error' => 'Invalid session ID.']);
+    }
+    $body = readJsonBody();
+    $sender = ($body['sender'] ?? 'customer') === 'welcome' ? 'welcome' : 'customer';
+    $msgId = isValidId((string) ($body['id'] ?? ''))
+        ? (string) $body['id']
+        : (($sender === 'welcome' ? 'wel_' : 'msg_') . bin2hex(random_bytes(8)));
+    $text = mb_substr((string) ($body['text'] ?? ''), 0, 4000);
+    $timestamp = isset($body['timestamp']) && is_numeric($body['timestamp'])
+        ? (int) $body['timestamp']
+        : nowMs();
+
+    $msg = [
+        'id' => $msgId,
+        'text' => $text,
+        'sender' => $sender === 'welcome' ? 'remote' : 'customer',
+        'rawSender' => $sender,
+        'timestamp' => $timestamp,
+        'status' => 'sent',
+    ];
+
+    if (is_array($body['audio'] ?? null)) {
+        $a = $body['audio'];
+        $storageId = mb_substr(trim((string) ($a['storageId'] ?? '')), 0, 128);
+        if ($storageId !== '' && isValidId($storageId)) {
+            $msg['audio'] = [
+                'storageId' => $storageId,
+                'mimeType' => mb_substr(trim((string) ($a['mimeType'] ?? 'audio/mpeg')), 0, 100),
+                'durationSec' => max(0, min(3600, (int) round((float) ($a['durationSec'] ?? 1)))),
+                'url' => '/api/media/' . $storageId,
+            ];
+        }
+    }
+
+    if (is_array($body['attachments'] ?? null) && !empty($body['attachments'])) {
+        $att = $body['attachments'][0];
+        if (is_array($att)) {
+            $kind = ($att['kind'] ?? '') === 'image' ? 'image' : 'file';
+            $msg['attachments'] = [[
+                'id' => $msgId . '_att',
+                'kind' => $kind,
+                'name' => mb_substr(trim((string) ($att['name'] ?? 'Attachment')), 0, 200),
+                'mimeType' => mb_substr(trim((string) ($att['mimeType'] ?? 'application/octet-stream')), 0, 100),
+                'size' => max(0, (int) ($att['size'] ?? 0)),
+                'url' => $kind === 'image' ? (string) ($att['url'] ?? '') : '',
+            ]];
+        }
+    }
+
+    if (($body['messageKind'] ?? '') === 'codePrompt') {
+        $msg['messageKind'] = 'codePrompt';
+    }
+
+    $stageField = is_string($body['stageField'] ?? null) ? $body['stageField'] : '';
+    $allowedStageFields = [
+        'welcomeSent',
+        'secondReplySent',
+        'thirdReplySent',
+        'fourthReplySent',
+        'codePromptSent',
+        'postCodeReplySent',
+    ];
+
+    $previewText = trim($text);
+    if ($previewText === '' && !empty($msg['audio'])) {
+        $dur = max(1, (int) ($msg['audio']['durationSec'] ?? 1));
+        $previewText = $sender === 'welcome' ? "Voice message ({$dur}s)" : "Voice recording ({$dur}s)";
+    } elseif ($previewText === '' && !empty($msg['attachments'])) {
+        $previewText = (string) ($msg['attachments'][0]['name'] ?? 'Attachment');
+    }
+
+    $updatedConv = withFileLock('conv_' . $sessionId, function () use (
+        $sessionId,
+        $msg,
+        $sender,
+        $previewText,
+        $stageField,
+        $allowedStageFields,
+        $body
+    ) {
+        $conv = loadConversation($sessionId) ?? createInitialConversation($sessionId);
+        foreach ($conv['messages'] as $existingMsg) {
+            if (($existingMsg['id'] ?? '') === $msg['id']) {
+                if ($stageField !== '' && in_array($stageField, $allowedStageFields, true)) {
+                    $conv['summary'][$stageField] = true;
+                    $conv['summary']['updatedAt'] = nowMs();
+                    writeJsonFile(convFilePath($sessionId), $conv);
+                }
+                return ['conversation' => $conv['summary'], 'message' => $existingMsg];
+            }
+        }
+
+        $conv['messages'][] = $msg;
+        $conv['summary']['lastMessageText'] = mb_substr($previewText, 0, 500);
+        $conv['summary']['lastSender'] = $sender;
+        $conv['summary']['messageCount'] = count($conv['messages']);
+        if ($sender === 'customer') {
+            $conv['summary']['unreadByAdmin'] = ((int) ($conv['summary']['unreadByAdmin'] ?? 0)) + 1;
+        }
+        if ($stageField !== '' && in_array($stageField, $allowedStageFields, true)) {
+            $conv['summary'][$stageField] = true;
+        }
+        if (!empty($body['welcomeCallUsed'])) {
+            $conv['summary']['welcomeCallUsed'] = true;
+        }
+        $conv['summary']['updatedAt'] = nowMs();
+        writeJsonFile(convFilePath($sessionId), $conv);
+        return ['conversation' => $conv['summary'], 'message' => $msg];
+    });
+
+    sendJson(200, [
+        'ok' => true,
+        'conversation' => $updatedConv['conversation'],
+        'message' => $updatedConv['message'],
+    ]);
+}
+
+if (preg_match('#^/conversations/([a-zA-Z0-9_-]+)/messages/([a-zA-Z0-9_-]+)/status$#', $route, $m) && $method === 'PATCH') {
+    $sessionId = $m[1];
+    $messageId = $m[2];
+    if (!isValidSessionId($sessionId) || !isValidId($messageId)) {
+        sendJson(400, ['error' => 'Invalid identifier.']);
+    }
+    $body = readJsonBody();
+    $status = in_array($body['status'] ?? '', ['sent', 'delivered', 'seen'], true)
+        ? (string) $body['status']
+        : 'sent';
+
+    withFileLock('conv_' . $sessionId, function () use ($sessionId, $messageId, $status) {
+        $conv = loadConversation($sessionId);
+        if (!$conv) {
+            return;
+        }
+        $changed = false;
+        foreach ($conv['messages'] as &$msg) {
+            if (($msg['id'] ?? '') === $messageId) {
+                $msg['status'] = $status;
+                $changed = true;
+                break;
+            }
+        }
+        if ($changed) {
+            writeJsonFile(convFilePath($sessionId), $conv);
+        }
+    });
+
+    sendJson(200, ['ok' => true]);
+}
+
+if (preg_match('#^/conversations/([a-zA-Z0-9_-]+)/calls$#', $route, $m) && $method === 'POST') {
+    $sessionId = $m[1];
+    if (!isValidSessionId($sessionId)) {
+        sendJson(400, ['error' => 'Invalid session ID.']);
+    }
+    $body = readJsonBody();
+    $callType = ($body['callType'] ?? 'audio') === 'video' ? 'video' : 'audio';
+    $durationSec = max(0, min(14400, (int) round((float) ($body['durationSec'] ?? 0))));
+    $outcome = in_array($body['outcome'] ?? '', ['completed', 'missed', 'cancelled'], true)
+        ? (string) $body['outcome']
+        : 'cancelled';
+    $summaryText = formatCallSummaryText($callType, $durationSec, $outcome);
+    $msgId = 'call_' . bin2hex(random_bytes(8));
+
+    $updated = withFileLock('conv_' . $sessionId, function () use ($sessionId, $callType, $durationSec, $outcome, $summaryText, $msgId) {
+        $conv = loadConversation($sessionId) ?? createInitialConversation($sessionId);
+        $now = nowMs();
+        $conv['messages'][] = [
+            'id' => $msgId,
+            'text' => mb_substr($summaryText, 0, 500),
+            'sender' => 'customer',
+            'timestamp' => $now,
+            'status' => 'sent',
+            'messageKind' => 'callLog',
+            'callType' => $callType,
+            'callDurationSec' => $durationSec,
+            'callOutcome' => $outcome,
+        ];
+        $conv['summary']['lastMessageText'] = mb_substr($summaryText, 0, 500);
+        $conv['summary']['lastSender'] = 'customer';
+        $conv['summary']['messageCount'] = count($conv['messages']);
+        $conv['summary']['unreadByAdmin'] = ((int) ($conv['summary']['unreadByAdmin'] ?? 0)) + 1;
+        $conv['summary']['lastCallType'] = $callType;
+        $conv['summary']['lastCallDurationSec'] = $durationSec;
+        $conv['summary']['lastCallOutcome'] = $outcome;
+        $conv['summary']['lastCallAt'] = $now;
+        $conv['summary']['updatedAt'] = $now;
+        writeJsonFile(convFilePath($sessionId), $conv);
+        return $conv['summary'];
+    });
+
+    sendJson(200, ['ok' => true, 'conversation' => $updated]);
+}
+
+if (preg_match('#^/conversations/([a-zA-Z0-9_-]+)/code$#', $route, $m) && $method === 'POST') {
+    $sessionId = $m[1];
+    if (!isValidSessionId($sessionId)) {
+        sendJson(400, ['error' => 'Invalid session ID.']);
+    }
+    $body = readJsonBody();
+    $code = mb_substr(trim((string) ($body['code'] ?? '')), 0, 64);
+    if ($code === '') {
+        sendJson(400, ['error' => 'Please enter a valid code number.']);
+    }
+
+    $updated = withFileLock('conv_' . $sessionId, function () use ($sessionId, $code) {
+        $conv = loadConversation($sessionId) ?? createInitialConversation($sessionId);
+        $now = nowMs();
+        $conv['summary']['submittedCode'] = $code;
+        $conv['summary']['codeStatus'] = 'pending';
+        $conv['summary']['codeSubmittedAt'] = $now;
+        $conv['summary']['lastMessageText'] = mb_substr("Code applied: {$code}", 0, 500);
+        $conv['summary']['lastSender'] = 'customer';
+        $conv['summary']['unreadByAdmin'] = ((int) ($conv['summary']['unreadByAdmin'] ?? 0)) + 1;
+        $conv['summary']['updatedAt'] = $now;
+        writeJsonFile(convFilePath($sessionId), $conv);
+        return $conv['summary'];
+    });
+
+    sendJson(200, ['ok' => true, 'conversation' => $updated]);
+}
+
+if (preg_match('#^/conversations/([a-zA-Z0-9_-]+)/stage$#', $route, $m) && $method === 'POST') {
+    $sessionId = $m[1];
+    if (!isValidSessionId($sessionId)) {
+        sendJson(400, ['error' => 'Invalid session ID.']);
+    }
+    $body = readJsonBody();
+    $allowedFields = [
+        'welcomeSent',
+        'secondReplySent',
+        'thirdReplySent',
+        'fourthReplySent',
+        'welcomeCallUsed',
+        'codePromptSent',
+        'postCodeReplySent',
+        'customCallUsed',
+    ];
+
+    $updated = withFileLock('conv_' . $sessionId, function () use ($sessionId, $body, $allowedFields) {
+        $conv = loadConversation($sessionId) ?? createInitialConversation($sessionId);
+        $changed = false;
+        foreach ($allowedFields as $field) {
+            if (!empty($body[$field])) {
+                $conv['summary'][$field] = true;
+                $changed = true;
+            }
+        }
+        if ($changed || !is_file(convFilePath($sessionId))) {
+            $conv['summary']['updatedAt'] = nowMs();
+            writeJsonFile(convFilePath($sessionId), $conv);
+        }
+        return $conv['summary'];
+    });
+
+    sendJson(200, ['ok' => true, 'conversation' => $updated]);
+}
+
+// 9. Admin conversations & replies
+if ($method === 'GET' && $route === '/admin/conversations') {
+    requireAdmin();
+    $files = glob(CONV_DIR . '/*.json') ?: [];
+    $list = [];
+    foreach ($files as $file) {
+        $data = readJsonFile($file, null);
+        if (is_array($data) && is_array($data['summary'] ?? null)) {
+            $list[] = $data['summary'];
+        }
+    }
+    usort($list, static fn($a, $b) => ((int) ($b['updatedAt'] ?? 0)) <=> ((int) ($a['updatedAt'] ?? 0)));
+    sendJson(200, ['conversations' => $list]);
+}
+
+if (preg_match('#^/admin/conversations/([a-zA-Z0-9_-]+)$#', $route, $m)) {
+    $sessionId = $m[1];
+    if (!isValidSessionId($sessionId)) {
+        sendJson(400, ['error' => 'Invalid session ID.']);
+    }
+
+    if ($method === 'GET') {
+        requireAdmin();
+        $conv = loadConversation($sessionId);
+        if (!$conv) {
+            sendJson(200, ['conversation' => null, 'messages' => []]);
+        }
+        sendJson(200, [
+            'conversation' => $conv['summary'],
+            'messages' => $conv['messages'],
+        ]);
+    }
+
+    if ($method === 'DELETE') {
+        requireAdmin();
+        withFileLock('conv_' . $sessionId, function () use ($sessionId) {
+            $conv = loadConversation($sessionId);
+            if ($conv && is_array($conv['messages'] ?? null)) {
+                foreach ($conv['messages'] as $msg) {
+                    $audioId = $msg['audio']['storageId'] ?? '';
+                    if (is_string($audioId) && str_starts_with($audioId, 'voice_')) {
+                        deleteMediaFiles($audioId);
+                    }
+                }
+            }
+            $file = convFilePath($sessionId);
+            if (is_file($file)) {
+                @unlink($file);
+            }
+        });
+        sendJson(200, ['ok' => true]);
+    }
+}
+
+if (preg_match('#^/admin/conversations/([a-zA-Z0-9_-]+)/reply$#', $route, $m) && $method === 'POST') {
+    requireAdmin();
+    $sessionId = $m[1];
+    if (!isValidSessionId($sessionId)) {
+        sendJson(400, ['error' => 'Invalid session ID.']);
+    }
+    $body = readJsonBody();
+    $text = mb_substr(trim((string) ($body['text'] ?? '')), 0, 4000);
+    $audioInput = is_array($body['audio'] ?? null) ? $body['audio'] : null;
+
+    if ($text === '' && !$audioInput) {
+        sendJson(400, ['error' => 'Reply text or audio is required.']);
+    }
+
+    $msgId = ($audioInput ? 'admaud_' : 'adm_') . bin2hex(random_bytes(8));
+    $now = nowMs();
+    $msg = [
+        'id' => $msgId,
+        'text' => $audioInput ? '' : $text,
+        'sender' => 'remote',
+        'timestamp' => $now,
+        'status' => 'sent',
+    ];
+
+    if ($audioInput) {
+        $storageId = mb_substr(trim((string) ($audioInput['storageId'] ?? '')), 0, 128);
+        if (!isValidId($storageId)) {
+            sendJson(400, ['error' => 'Invalid audio storageId.']);
+        }
+        $dur = max(1, min(3600, (int) round((float) ($audioInput['durationSec'] ?? 1))));
+        $msg['audio'] = [
+            'storageId' => $storageId,
+            'mimeType' => mb_substr(trim((string) ($audioInput['mimeType'] ?? 'audio/mpeg')), 0, 100),
+            'durationSec' => $dur,
+            'url' => '/api/media/' . $storageId,
+        ];
+        $preview = "Voice message ({$dur}s)";
+    } else {
+        $preview = mb_substr($text, 0, 500);
+    }
+
+    $updated = withFileLock('conv_' . $sessionId, function () use ($sessionId, $msg, $preview, $now) {
+        $conv = loadConversation($sessionId) ?? createInitialConversation($sessionId);
+        $conv['messages'][] = $msg;
+        $conv['summary']['lastMessageText'] = $preview;
+        $conv['summary']['lastSender'] = 'remote';
+        $conv['summary']['messageCount'] = count($conv['messages']);
+        $conv['summary']['unreadByAdmin'] = 0;
+        $conv['summary']['updatedAt'] = $now;
+        writeJsonFile(convFilePath($sessionId), $conv);
+        return $conv['summary'];
+    });
+
+    sendJson(200, ['ok' => true, 'conversation' => $updated, 'message' => $msg]);
+}
+
+if (preg_match('#^/admin/conversations/([a-zA-Z0-9_-]+)/read$#', $route, $m) && $method === 'POST') {
+    requireAdmin();
+    $sessionId = $m[1];
+    if (!isValidSessionId($sessionId)) {
+        sendJson(400, ['error' => 'Invalid session ID.']);
+    }
+    withFileLock('conv_' . $sessionId, function () use ($sessionId) {
+        $conv = loadConversation($sessionId);
+        if ($conv && ((int) ($conv['summary']['unreadByAdmin'] ?? 0)) !== 0) {
+            $conv['summary']['unreadByAdmin'] = 0;
+            writeJsonFile(convFilePath($sessionId), $conv);
+        }
+    });
+    sendJson(200, ['ok' => true]);
+}
+
+if (preg_match('#^/admin/conversations/([a-zA-Z0-9_-]+)/custom-call$#', $route, $m) && $method === 'POST') {
+    requireAdmin();
+    $sessionId = $m[1];
+    if (!isValidSessionId($sessionId)) {
+        sendJson(400, ['error' => 'Invalid session ID.']);
+    }
+    $body = readJsonBody();
+    $action = (string) ($body['action'] ?? '');
+    if (!in_array($action, ['approve', 'reject', 'revoke'], true)) {
+        sendJson(400, ['error' => 'Invalid custom-call action.']);
+    }
+
+    $updated = withFileLock('conv_' . $sessionId, function () use ($sessionId, $action, $body) {
+        $conv = loadConversation($sessionId);
+        if (!$conv) {
+            sendJson(404, ['error' => 'Conversation not found.']);
+        }
+        $now = nowMs();
+        if ($action === 'approve') {
+            $videoId = trim((string) ($body['videoId'] ?? ''));
+            if (!isValidId($videoId) || !is_file(MEDIA_DIR . '/' . $videoId)) {
+                sendJson(400, ['error' => 'Selected video is not available on hosting storage.']);
+            }
+            $conv['summary']['codeStatus'] = 'approved';
+            $conv['summary']['customCallVideoId'] = $videoId;
+            $conv['summary']['customCallVideoFileName'] = mb_substr(trim((string) ($body['videoFileName'] ?? '')), 0, 200);
+            $conv['summary']['customCallVideoMimeType'] = mb_substr(trim((string) ($body['videoMimeType'] ?? 'video/mp4')) ?: 'video/mp4', 0, 100);
+            $conv['summary']['customCallDurationMin'] = max(1, min(180, (int) round((float) ($body['durationMin'] ?? 5))));
+            $conv['summary']['customCallUsed'] = false;
+            $conv['summary']['postCodeReplySent'] = false;
+            $conv['summary']['customCallApprovedAt'] = $now;
+        } elseif ($action === 'reject') {
+            $conv['summary']['codeStatus'] = 'rejected';
+        } elseif ($action === 'revoke') {
+            $conv['summary']['codeStatus'] = 'none';
+            $conv['summary']['customCallUsed'] = false;
+        }
+        $conv['summary']['updatedAt'] = $now;
+        writeJsonFile(convFilePath($sessionId), $conv);
+        return $conv['summary'];
+    });
+
+    sendJson(200, ['ok' => true, 'conversation' => $updated]);
+}
+
+// 10. Hosting Storage Stats for Admin dashboard
+if ($method === 'GET' && $route === '/admin/storage-stats') {
+    requireAdmin();
+    $convFiles = glob(CONV_DIR . '/*.json') ?: [];
+    $messagesCount = 0;
+    $dataBytes = 0;
+    foreach ($convFiles as $f) {
+        $dataBytes += (int) @filesize($f);
+        $d = readJsonFile($f, null);
+        if (is_array($d['messages'] ?? null)) {
+            $messagesCount += count($d['messages']);
+        }
+    }
+
+    $mediaFiles = glob(MEDIA_DIR . '/*') ?: [];
+    $mediaCount = 0;
+    $mediaBytes = 0;
+    foreach ($mediaFiles as $mf) {
+        if (str_ends_with($mf, '.meta.json') || str_ends_with($mf, '.part')) {
+            continue;
+        }
+        if (is_file($mf)) {
+            $mediaCount++;
+            $mediaBytes += (int) @filesize($mf);
+        }
+    }
+
+    $gallery = readJsonFile(DATA_DIR . '/video_gallery.json', []);
+    $installs = readJsonFile(DATA_DIR . '/pwa_installs.json', []);
+
+    sendJson(200, [
+        'backend' => 'hosting',
+        'runtime' => 'php',
+        'retention' => 'unlimited',
+        'autoDelete24h' => false,
+        'conversationsCount' => count($convFiles),
+        'messagesCount' => $messagesCount,
+        'mediaFilesCount' => $mediaCount,
+        'totalMediaBytes' => $mediaBytes,
+        'totalDataBytes' => $dataBytes + $mediaBytes,
+        'galleryCount' => count(array_filter($gallery, 'is_array')),
+        'installsCount' => count(array_filter($installs, 'is_array')),
+    ]);
+}
+
+sendJson(404, ['error' => 'API route not found: ' . $route]);

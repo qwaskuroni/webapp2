@@ -29,7 +29,6 @@ interface ChatHeaderProps {
   canInstall?: boolean;
   onInstallApp?: () => void;
   onRefreshSystem?: () => Promise<void> | void;
-  onOpenAdmin: () => void;
 }
 
 type ActiveCallType = 'audio' | 'video' | null;
@@ -38,9 +37,6 @@ type CallPhase =
   | 'connected'
   | 'repeat-disconnecting'
   | 'denied-disconnecting';
-
-const HOLD_DURATION_MS = 20_000;
-const FEEDBACK_DELAY_MS = 2_500;
 
 function formatTimer(totalSec: number): string {
   const safe = Math.max(0, Math.floor(totalSec));
@@ -57,9 +53,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   canInstall = false,
   onInstallApp,
   onRefreshSystem,
-  onOpenAdmin,
 }) => {
-  const [holdProgress, setHoldProgress] = useState<number>(0);
   const [isPreviewOpen, setIsPreviewOpen] = useState<boolean>(false);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
 
@@ -71,10 +65,6 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   const [remoteVideoUrl, setRemoteVideoUrl] = useState<string>('');
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const [isSpeakerOn, setIsSpeakerOn] = useState<boolean>(true);
-
-  const holdStartRef = useRef<number | null>(null);
-  const intervalRef = useRef<number | null>(null);
-  const triggeredRef = useRef<boolean>(false);
 
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -575,21 +565,8 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
     stopCallResources,
   ]);
 
-  const cancelHold = useCallback(() => {
-    if (intervalRef.current !== null) {
-      window.clearInterval(intervalRef.current);
-      intervalRef.current = null;
-    }
-    holdStartRef.current = null;
-    triggeredRef.current = false;
-    setHoldProgress(0);
-  }, []);
-
   useEffect(() => {
     return () => {
-      if (intervalRef.current !== null) {
-        window.clearInterval(intervalRef.current);
-      }
       stopCallResources();
     };
   }, [stopCallResources]);
@@ -607,43 +584,6 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isPreviewOpen, activeCall, handleManualHangup]);
-
-  const handlePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
-    if (e.button !== 0 && e.pointerType === 'mouse') return;
-    e.preventDefault();
-    e.stopPropagation();
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // Ignore if pointer capture is unsupported
-    }
-
-    cancelHold();
-    holdStartRef.current = Date.now();
-    triggeredRef.current = false;
-
-    intervalRef.current = window.setInterval(() => {
-      if (holdStartRef.current === null) return;
-      const elapsed = Date.now() - holdStartRef.current;
-
-      if (elapsed >= HOLD_DURATION_MS) {
-        if (!triggeredRef.current) {
-          triggeredRef.current = true;
-          cancelHold();
-          onOpenAdmin();
-        }
-        return;
-      }
-
-      if (elapsed >= FEEDBACK_DELAY_MS) {
-        setHoldProgress(Math.min(1, elapsed / HOLD_DURATION_MS));
-      }
-    }, 100);
-  };
-
-  const radius = 9;
-  const circumference = 2 * Math.PI * radius;
-  const dashOffset = circumference * (1 - holdProgress);
 
   const showLiveVideoLayout =
     activeCall === 'video' &&
@@ -677,50 +617,12 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
                 )}
               </button>
 
-              {/* Online green icon with expanded invisible 44px touch area for reliable 20s hold */}
-              <button
-                type="button"
-                onClick={(e) => e.stopPropagation()}
-                onPointerDown={handlePointerDown}
-                onPointerUp={cancelHold}
-                onPointerCancel={cancelHold}
-                onContextMenu={(e) => e.preventDefault()}
+              <span
                 aria-label={isOnline ? 'Online status' : 'Offline status'}
-                className="absolute -bottom-3 -right-3 z-10 w-10 h-10 flex items-center justify-center touch-none select-none focus:outline-none cursor-default"
-              >
-                {holdProgress > 0 && (
-                  <svg
-                    className="w-5 h-5 -rotate-90 pointer-events-none"
-                    viewBox="0 0 22 22"
-                    aria-hidden="true"
-                  >
-                    <circle
-                      cx="11"
-                      cy="11"
-                      r={radius}
-                      fill="none"
-                      stroke="rgba(16, 185, 129, 0.25)"
-                      strokeWidth="2"
-                    />
-                    <circle
-                      cx="11"
-                      cy="11"
-                      r={radius}
-                      fill="none"
-                      stroke="#34D399"
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                      strokeDasharray={circumference}
-                      strokeDashoffset={dashOffset}
-                    />
-                  </svg>
-                )}
-                <span
-                  className={`absolute w-3 h-3 rounded-full ring-2 ring-[#11141B] ${
-                    isOnline ? 'bg-emerald-500' : 'bg-amber-500'
-                  }`}
-                />
-              </button>
+                className={`absolute bottom-0 right-0 z-10 w-3 h-3 rounded-full ring-2 ring-[#11141B] pointer-events-none ${
+                  isOnline ? 'bg-emerald-500' : 'bg-amber-500'
+                }`}
+              />
             </div>
 
             <div className="min-w-0">

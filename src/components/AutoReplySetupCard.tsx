@@ -168,7 +168,7 @@ export const AutoReplySetupCard: React.FC<AutoReplySetupCardProps> = ({
       window.setTimeout(() => setJustSaved(false), 1800);
     } catch (err) {
       setAudioError(
-        err instanceof Error ? err.message : 'Failed to save to Firebase.',
+        err instanceof Error ? err.message : 'Failed to save to Hosting server.',
       );
     } finally {
       setIsSaving(false);
@@ -395,8 +395,8 @@ export const AutoReplySetupCard: React.FC<AutoReplySetupCardProps> = ({
         <div className="min-w-0">
           <h3 className="text-sm font-semibold text-[#F3F5F8]">{title}</h3>
           <p className="mt-0.5 text-xs text-[#9CA3AF]">
-            <span className="tabular-nums">{activeCount}</span> saved in
-            Firebase · {subtitle}
+            <span className="tabular-nums">{activeCount}</span> saved on
+            Hosting · {subtitle}
           </p>
         </div>
 
@@ -427,11 +427,11 @@ export const AutoReplySetupCard: React.FC<AutoReplySetupCardProps> = ({
 
         {loadState === 'loading' ? (
           <p className="text-sm text-[#9CA3AF] py-3 text-center">
-            Loading saved items from Firebase...
+            Loading saved items from Hosting...
           </p>
         ) : loadState === 'error' ? (
           <p className="text-sm text-rose-300 py-3 text-center">
-            Could not load saved items from Firebase. Check the error banner
+            Could not load saved items from Hosting. Check the error banner
             above and tap Retry before editing.
           </p>
         ) : draftConfig.messages.length === 0 ? (
@@ -597,7 +597,7 @@ export const AutoReplySetupCard: React.FC<AutoReplySetupCardProps> = ({
               {isSaving
                 ? 'Saving...'
                 : justSaved
-                  ? 'Saved to Firebase'
+                  ? 'Saved on Hosting'
                   : hasUnsavedText
                     ? 'Save Changes'
                     : 'Save Setup'}

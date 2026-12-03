@@ -17,10 +17,18 @@
   RewriteEngine On
   RewriteBase /
 
-  # Keep cPanel SSL verification & git protection safe
+  # Preserve Authorization header across cPanel FastCGI / PHP-FPM / LiteSpeed
+  RewriteCond %{HTTP:Authorization} ^(.*)
+  RewriteRule .* - [E=HTTP_AUTHORIZATION:%1]
+
+  # Block direct public access to hosting storage data and git metadata
+  RewriteRule ^api/data(/.*)?$ - [F,L]
   RewriteRule (^|/)\.git - [F,L]
 
-  # SPA fallback to index.html for client-side routing
+  # Route /api/* requests to PHP hosting storage backend
+  RewriteRule ^api(/.*)?$ /api/index.php [QSA,L]
+
+  # SPA fallback to index.html for client-side routing (/ and /admin)
   RewriteRule ^index\.html$ - [L]
   RewriteCond %{REQUEST_FILENAME} !-f
   RewriteCond %{REQUEST_FILENAME} !-d
