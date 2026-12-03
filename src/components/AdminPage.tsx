@@ -57,6 +57,7 @@ import {
   compressAppIconPngForFirestore,
   compressLogoForFirestore,
   resolveFirestoreVideoUrl,
+  uploadApkToHosting,
   uploadVideoToFirestore,
 } from '../services/firebaseMedia';
 import {
@@ -67,6 +68,7 @@ import {
 } from '../services/mediaStorage';
 import {getMessagingService} from '../services/messagingService';
 import type {
+  AndroidApkConfig,
   BrandProfile,
   ChatMessage,
   ConversationSummary,
@@ -94,6 +96,7 @@ type AdminSection =
   | 'welcomeCall'
   | 'videoGallery'
   | 'postCode'
+  | 'androidApp'
   | 'branding'
   | 'firebase';
 
@@ -331,6 +334,34 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const [showWelcomeGalleryPicker, setShowWelcomeGalleryPicker] =
     useState(false);
   const galleryVideoInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Android App (.apk) management state
+  const [apkConfig, setApkConfig] = useState<AndroidApkConfig>({
+    available: false,
+    enabled: false,
+    fileId: '',
+    fileName: '',
+    appName: '',
+    version: '',
+    releaseNote: '',
+    sizeBytes: 0,
+    downloadCount: 0,
+    uploadedAt: 0,
+    updatedAt: 0,
+    downloadUrl: '',
+  });
+  const [apkEnabledDraft, setApkEnabledDraft] = useState(true);
+  const [apkAppNameDraft, setApkAppNameDraft] = useState('');
+  const [apkVersionDraft, setApkVersionDraft] = useState('');
+  const [apkReleaseNoteDraft, setApkReleaseNoteDraft] = useState('');
+  const [apkUploadPercent, setApkUploadPercent] = useState<number | null>(null);
+  const [isUploadingApk, setIsUploadingApk] = useState(false);
+  const [isSavingApk, setIsSavingApk] = useState(false);
+  const [isDeletingApk, setIsDeletingApk] = useState(false);
+  const [confirmDeleteApk, setConfirmDeleteApk] = useState(false);
+  const [apkError, setApkError] = useState<string | null>(null);
+  const [apkSuccessMsg, setApkSuccessMsg] = useState<string | null>(null);
+  const apkFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const threadBottomRef = useRef<HTMLDivElement | null>(null);
 
@@ -578,10 +609,26 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     }
   };
 
+  const loadAdminApkConfig = async () => {
+    try {
+      const cfg = await getMessagingService().getAdminApkConfig();
+      setApkConfig(cfg);
+      setApkEnabledDraft(cfg.fileId ? cfg.enabled : true);
+      setApkAppNameDraft(cfg.appName || '');
+      setApkVersionDraft(cfg.version || '');
+      setApkReleaseNoteDraft(cfg.releaseNote || '');
+    } catch (err) {
+      setApkError(
+        err instanceof Error ? err.message : 'Failed to load Android APK config.',
+      );
+    }
+  };
+
   useEffect(() => {
     if (!isAdmin) return;
     if (reloadNonce > 0) {
       void loadVideoGallery(true);
+      void loadAdminApkConfig();
       if (activeSection === 'firebase') {
         void loadHostingStorageStats();
       }
@@ -590,12 +637,17 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     if (galleryLoadState === 'idle') {
       void loadVideoGallery(false);
     }
+    void loadAdminApkConfig();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isAdmin, reloadNonce]);
 
   useEffect(() => {
-    if (!isAdmin || activeSection !== 'firebase') return;
-    void loadHostingStorageStats();
+    if (!isAdmin) return;
+    if (activeSection === 'firebase') {
+      void loadHostingStorageStats();
+    } else if (activeSection === 'androidApp') {
+      void loadAdminApkConfig();
+    }
   }, [isAdmin, activeSection]);
 
   // Subscribe to selected customer thread in real time
@@ -1146,6 +1198,159 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       );
     } finally {
       setIsSavingCall(false);
+    }
+  };
+
+  const handleApkFileSelected = async (files: FileList | null) => {
+    const file = files?.[0];
+    if (!file || isUploadingApk) return;
+    setApkError(null);
+    setApkSuccessMsg(null);
+    setConfirmDeleteApk(false);
+    setIsUploadingApk(true);
+    setApkUploadPercent(0);
+    try {
+      const rawId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const apkId = `apk_${rawId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
+      const uploaded = await uploadApkToHosting(apkId, file, (pct) => {
+        setApkUploadPercent(pct);
+      });
+
+      const resolvedAppName =
+        apkAppNameDraft.trim() ||
+        brandAppName.trim() ||
+        brandName.trim() ||
+        file.name.replace(/\.apk$/i, '').slice(0, 64);
+
+      const saved = await getMessagingService().saveAdminApkConfig({
+        enabled: true,
+        fileId: uploaded.fileId,
+        fileName: uploaded.fileName,
+        appName: resolvedAppName,
+        version: apkVersionDraft.trim(),
+        releaseNote: apkReleaseNoteDraft.trim(),
+        sizeBytes: uploaded.sizeBytes,
+      });
+
+      setApkConfig(saved);
+      setApkEnabledDraft(saved.enabled);
+      setApkAppNameDraft(saved.appName);
+      setApkVersionDraft(saved.version);
+      setApkReleaseNoteDraft(saved.releaseNote);
+      setApkSuccessMsg(
+        `"${saved.fileName}" uploaded and active for customer download.`,
+      );
+      window.setTimeout(() => setApkSuccessMsg(null), 4000);
+    } catch (err) {
+      setApkError(
+        err instanceof Error ? err.message : 'Failed to upload Android APK.',
+      );
+    } finally {
+      setIsUploadingApk(false);
+      setApkUploadPercent(null);
+    }
+  };
+
+  const handleSaveApkSettings = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!apkConfig.fileId || isSavingApk || isUploadingApk) return;
+    setApkError(null);
+    setApkSuccessMsg(null);
+    setIsSavingApk(true);
+    try {
+      const saved = await getMessagingService().saveAdminApkConfig({
+        enabled: apkEnabledDraft,
+        fileId: apkConfig.fileId,
+        fileName: apkConfig.fileName,
+        appName: apkAppNameDraft.trim(),
+        version: apkVersionDraft.trim(),
+        releaseNote: apkReleaseNoteDraft.trim(),
+        sizeBytes: apkConfig.sizeBytes,
+      });
+      setApkConfig(saved);
+      setApkEnabledDraft(saved.enabled);
+      setApkSuccessMsg('Android APK settings saved.');
+      window.setTimeout(() => setApkSuccessMsg(null), 3000);
+    } catch (err) {
+      setApkError(
+        err instanceof Error ? err.message : 'Failed to save APK settings.',
+      );
+    } finally {
+      setIsSavingApk(false);
+    }
+  };
+
+  const handleToggleApkEnabled = async () => {
+    const nextEnabled = !apkEnabledDraft;
+    setApkEnabledDraft(nextEnabled);
+    if (!apkConfig.fileId || isSavingApk || isUploadingApk) return;
+    setApkError(null);
+    setApkSuccessMsg(null);
+    setIsSavingApk(true);
+    try {
+      const saved = await getMessagingService().saveAdminApkConfig({
+        enabled: nextEnabled,
+        fileId: apkConfig.fileId,
+        fileName: apkConfig.fileName,
+        appName: apkAppNameDraft.trim(),
+        version: apkVersionDraft.trim(),
+        releaseNote: apkReleaseNoteDraft.trim(),
+        sizeBytes: apkConfig.sizeBytes,
+      });
+      setApkConfig(saved);
+      setApkEnabledDraft(saved.enabled);
+      setApkSuccessMsg(
+        saved.enabled
+          ? 'Customer APK download enabled.'
+          : 'Customer APK download paused (using Browser Home Screen install).',
+      );
+      window.setTimeout(() => setApkSuccessMsg(null), 3000);
+    } catch (err) {
+      setApkEnabledDraft(!nextEnabled);
+      setApkError(
+        err instanceof Error ? err.message : 'Failed to update APK status.',
+      );
+    } finally {
+      setIsSavingApk(false);
+    }
+  };
+
+  const handleDeleteApk = async () => {
+    if (!confirmDeleteApk) {
+      setConfirmDeleteApk(true);
+      return;
+    }
+    setApkError(null);
+    setApkSuccessMsg(null);
+    setIsDeletingApk(true);
+    try {
+      await getMessagingService().deleteAdminApk();
+      setApkConfig({
+        available: false,
+        enabled: false,
+        fileId: '',
+        fileName: '',
+        appName: '',
+        version: '',
+        releaseNote: '',
+        sizeBytes: 0,
+        downloadCount: 0,
+        uploadedAt: 0,
+        updatedAt: 0,
+        downloadUrl: '',
+      });
+      setConfirmDeleteApk(false);
+      setApkSuccessMsg('APK removed from hosting server.');
+      window.setTimeout(() => setApkSuccessMsg(null), 3000);
+    } catch (err) {
+      setApkError(
+        err instanceof Error ? err.message : 'Failed to delete APK.',
+      );
+    } finally {
+      setIsDeletingApk(false);
     }
   };
 
@@ -1762,6 +1967,18 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       description: 'Code box message & no-call reply',
       icon: KeyRound,
       meta: `${totalPostCodeItems}`,
+    },
+    {
+      id: 'androidApp',
+      label: 'Android App (.apk)',
+      description: 'Upload APK & customer auto-download',
+      icon: Smartphone,
+      meta: apkConfig.available
+        ? 'Active'
+        : apkConfig.fileId
+          ? 'Paused'
+          : undefined,
+      highlight: apkConfig.available,
     },
     {
       id: 'branding',
@@ -3935,6 +4152,284 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                     }}
                   />
                 </section>
+              )}
+
+              {/* SECTION: ANDROID APP (.APK) UPLOAD & CUSTOMER DOWNLOAD */}
+              {activeSection === 'androidApp' && (
+                <div className="space-y-5">
+                  <section className="rounded-2xl bg-[#12151C] border border-white/[0.08] p-4 space-y-4">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="flex items-start gap-3 min-w-0">
+                        <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-500/25 flex items-center justify-center text-emerald-400 shrink-0">
+                          <Smartphone className="w-5 h-5" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h2 className="text-sm font-semibold text-[#F3F5F8]">
+                              Android App (.apk) Distribution
+                            </h2>
+                            <span
+                              className={`px-2 py-0.5 rounded-md text-[11px] font-semibold ${
+                                apkConfig.available
+                                  ? 'bg-emerald-500/15 border border-emerald-500/30 text-emerald-300'
+                                  : apkConfig.fileId
+                                    ? 'bg-amber-500/15 border border-amber-500/30 text-amber-300'
+                                    : 'bg-white/[0.07] text-[#9CA3AF]'
+                              }`}
+                            >
+                              {apkConfig.available
+                                ? 'Live for Customers'
+                                : apkConfig.fileId
+                                  ? 'Paused'
+                                  : 'No APK Uploaded'}
+                            </span>
+                          </div>
+                          <p className="mt-1 text-xs text-[#9CA3AF] leading-relaxed">
+                            Upload your compiled <code className="text-[#E5E7EB]">.apk</code>{' '}
+                            file directly to hosting storage. When enabled, tapping the
+                            header Download icon starts an automatic APK download and shows
+                            an install permission popup to customers.
+                          </p>
+                        </div>
+                      </div>
+
+                      {apkConfig.fileId && (
+                        <button
+                          type="button"
+                          disabled={isSavingApk || isUploadingApk}
+                          onClick={() => void handleToggleApkEnabled()}
+                          className={`min-h-[40px] px-3.5 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                            apkEnabledDraft
+                              ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                              : 'bg-white/[0.08] hover:bg-white/[0.14] text-[#D1D5DB]'
+                          }`}
+                        >
+                          {apkEnabledDraft ? 'Customer Download: ON' : 'Customer Download: OFF'}
+                        </button>
+                      )}
+                    </div>
+
+                    <input
+                      ref={apkFileInputRef}
+                      type="file"
+                      accept=".apk,application/vnd.android.package-archive"
+                      className="hidden"
+                      onChange={(e) => {
+                        void handleApkFileSelected(e.target.files);
+                        e.target.value = '';
+                      }}
+                    />
+
+                    {apkError && (
+                      <div className="rounded-xl bg-rose-500/12 border border-rose-500/25 px-3 py-2 text-xs text-rose-200">
+                        {apkError}
+                      </div>
+                    )}
+                    {apkSuccessMsg && (
+                      <div className="rounded-xl bg-emerald-500/12 border border-emerald-500/25 px-3 py-2 text-xs text-emerald-200">
+                        {apkSuccessMsg}
+                      </div>
+                    )}
+
+                    {/* Upload Area */}
+                    <div className="rounded-xl bg-[#0E1117] border border-dashed border-white/[0.14] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                      <div className="space-y-1 min-w-0">
+                        <p className="text-xs sm:text-sm font-medium text-[#F3F5F8]">
+                          {apkConfig.fileId
+                            ? 'Upload New APK Version'
+                            : 'Upload Android APK File'}
+                        </p>
+                        <p className="text-xs text-[#9CA3AF]">
+                          Supports <code className="text-[#D1D5DB]">.apk</code> packages up
+                          to 150 MB via chunked hosting upload
+                        </p>
+                        {apkUploadPercent !== null && (
+                          <div className="pt-2 space-y-1.5">
+                            <div className="h-1.5 w-full rounded-full bg-white/[0.08] overflow-hidden">
+                              <div
+                                style={{width: `${apkUploadPercent}%`}}
+                                className="h-full bg-[#0099FF] transition-all duration-150"
+                              />
+                            </div>
+                            <p className="text-[11px] text-[#38BDF8] tabular-nums">
+                              Uploading APK to hosting server... {apkUploadPercent}%
+                            </p>
+                          </div>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={isUploadingApk}
+                        onClick={() => apkFileInputRef.current?.click()}
+                        className="min-h-[44px] px-4 rounded-xl bg-[#0099FF] hover:bg-[#19A5FF] disabled:opacity-50 text-xs sm:text-sm font-semibold text-white inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Upload className="w-4 h-4" />
+                        <span>
+                          {isUploadingApk
+                            ? `Uploading ${apkUploadPercent ?? 0}%`
+                            : apkConfig.fileId
+                              ? 'Replace APK'
+                              : 'Upload .apk File'}
+                        </span>
+                      </button>
+                    </div>
+
+                    {/* Current Uploaded APK Card */}
+                    {apkConfig.fileId && (
+                      <div className="rounded-xl bg-[#0E1117] border border-white/[0.08] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="text-sm font-semibold text-[#F3F5F8] truncate">
+                              {apkConfig.fileName}
+                            </p>
+                            {apkConfig.version && (
+                              <span className="px-2 py-0.5 rounded-md bg-white/[0.07] text-[11px] font-mono text-[#D1D5DB]">
+                                v{apkConfig.version}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-xs text-[#9CA3AF] tabular-nums">
+                            {formatFileSize(apkConfig.sizeBytes)} ·{' '}
+                            <span className="text-emerald-300 font-medium">
+                              {apkConfig.downloadCount} downloads
+                            </span>
+                            {apkConfig.uploadedAt
+                              ? ` · Uploaded ${formatTime(apkConfig.uploadedAt)}`
+                              : ''}
+                          </p>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          {apkConfig.available && (
+                            <a
+                              href={apkConfig.downloadUrl || '/api/apk/download'}
+                              download={apkConfig.fileName || 'app-release.apk'}
+                              className="min-h-[38px] px-3 rounded-xl bg-white/[0.07] hover:bg-white/[0.13] text-xs font-medium text-[#F3F5F8] inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                            >
+                              <Download className="w-3.5 h-3.5 text-emerald-400" />
+                              <span>Test Download</span>
+                            </a>
+                          )}
+
+                          <button
+                            type="button"
+                            disabled={isDeletingApk}
+                            onClick={() => void handleDeleteApk()}
+                            onBlur={() => setConfirmDeleteApk(false)}
+                            className={`min-h-[38px] px-3 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                              confirmDeleteApk
+                                ? 'bg-rose-600 text-white'
+                                : 'bg-white/[0.05] hover:bg-rose-500/20 text-[#9CA3AF] hover:text-rose-300'
+                            }`}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>
+                              {isDeletingApk
+                                ? 'Removing...'
+                                : confirmDeleteApk
+                                  ? 'Confirm Delete'
+                                  : 'Delete APK'}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </section>
+
+                  {/* APK Popup Details Form */}
+                  {apkConfig.fileId && (
+                    <section className="rounded-2xl bg-[#12151C] border border-white/[0.08] overflow-hidden">
+                      <div className="px-4 py-3.5 border-b border-white/[0.08]">
+                        <h3 className="text-sm font-semibold text-[#F3F5F8]">
+                          Download Popup Details
+                        </h3>
+                        <p className="mt-0.5 text-xs text-[#9CA3AF]">
+                          Shown to customers inside the download &amp; install permission
+                          popup
+                        </p>
+                      </div>
+
+                      <form
+                        onSubmit={(e) => void handleSaveApkSettings(e)}
+                        className="p-4 space-y-4"
+                      >
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                          <div>
+                            <label
+                              htmlFor="apk-app-name"
+                              className="block text-xs font-medium text-[#9CA3AF] mb-1.5"
+                            >
+                              App Name
+                            </label>
+                            <input
+                              id="apk-app-name"
+                              type="text"
+                              maxLength={64}
+                              value={apkAppNameDraft}
+                              onChange={(e) => setApkAppNameDraft(e.target.value)}
+                              placeholder={
+                                brandAppName.trim() ||
+                                brandName.trim() ||
+                                'Android App'
+                              }
+                              className="w-full min-h-[42px] rounded-xl bg-[#0E1117] border border-white/[0.08] px-3.5 text-sm text-[#F3F5F8] placeholder:text-[#6B7280] focus:outline-none focus:border-[#0099FF]/60"
+                            />
+                          </div>
+
+                          <div>
+                            <label
+                              htmlFor="apk-version"
+                              className="block text-xs font-medium text-[#9CA3AF] mb-1.5"
+                            >
+                              Version (Optional)
+                            </label>
+                            <input
+                              id="apk-version"
+                              type="text"
+                              maxLength={32}
+                              value={apkVersionDraft}
+                              onChange={(e) => setApkVersionDraft(e.target.value)}
+                              placeholder="1.0.0"
+                              className="w-full min-h-[42px] rounded-xl bg-[#0E1117] border border-white/[0.08] px-3.5 text-sm text-[#F3F5F8] placeholder:text-[#6B7280] focus:outline-none focus:border-[#0099FF]/60"
+                            />
+                          </div>
+                        </div>
+
+                        <div>
+                          <label
+                            htmlFor="apk-release-note"
+                            className="block text-xs font-medium text-[#9CA3AF] mb-1.5"
+                          >
+                            Custom Note in Install Popup (Optional)
+                          </label>
+                          <textarea
+                            id="apk-release-note"
+                            rows={2}
+                            maxLength={400}
+                            value={apkReleaseNoteDraft}
+                            onChange={(e) => setApkReleaseNoteDraft(e.target.value)}
+                            placeholder="e.g. Tap Open once downloaded and allow install from this source."
+                            className="w-full rounded-xl bg-[#0E1117] border border-white/[0.08] px-3.5 py-2.5 text-sm text-[#F3F5F8] placeholder:text-[#6B7280] focus:outline-none focus:border-[#0099FF]/60 resize-none"
+                          />
+                        </div>
+
+                        <div className="flex justify-end">
+                          <button
+                            type="submit"
+                            disabled={isSavingApk || isUploadingApk}
+                            className="min-h-[42px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs sm:text-sm font-semibold text-white inline-flex items-center gap-2 transition-colors whitespace-nowrap"
+                          >
+                            <Check className="w-4 h-4" />
+                            <span>
+                              {isSavingApk ? 'Saving...' : 'Save App Settings'}
+                            </span>
+                          </button>
+                        </div>
+                      </form>
+                    </section>
+                  )}
+                </div>
               )}
 
               {/* SECTION 6: BRANDING, PROFILE LOGO & HOME SCREEN APP ICON */}

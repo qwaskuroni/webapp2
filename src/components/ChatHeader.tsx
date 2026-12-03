@@ -27,6 +27,7 @@ interface ChatHeaderProps {
   welcomeCallConfig: WelcomeCallConfig;
   conversation?: ConversationSummary | null;
   canInstall?: boolean;
+  isApkDownload?: boolean;
   onInstallApp?: () => void;
   onRefreshSystem?: () => Promise<void> | void;
 }
@@ -51,6 +52,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   welcomeCallConfig,
   conversation = null,
   canInstall = false,
+  isApkDownload = false,
   onInstallApp,
   onRefreshSystem,
 }) => {
@@ -641,8 +643,16 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
               <button
                 type="button"
                 onClick={onInstallApp}
-                aria-label="Install app to home screen"
-                title="Add to Home Screen"
+                aria-label={
+                  isApkDownload
+                    ? 'Download Android App (.apk)'
+                    : 'Install app to home screen'
+                }
+                title={
+                  isApkDownload
+                    ? 'Download Android App (.apk)'
+                    : 'Add to Home Screen'
+                }
                 className="min-h-[44px] min-w-[40px] sm:min-w-[44px] flex items-center justify-center rounded-full text-emerald-400 hover:text-emerald-300 hover:bg-emerald-500/12 active:scale-[0.95] transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/70"
               >
                 <Download className="w-[19px] h-[19px] stroke-[2]" />

@@ -10,6 +10,7 @@ import {
 // 768 KB binary chunks keep every HTTP upload well below PHP post_max_size / Apache limits
 const UPLOAD_CHUNK_BYTES = 768 * 1024;
 const MAX_VIDEO_BYTES = 100 * 1024 * 1024;
+const MAX_APK_BYTES = 150 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
 const NEGATIVE_CACHE_TTL_MS = 2 * 60 * 1000;
 
@@ -52,8 +53,8 @@ async function uploadBlobChunksToHosting(
   const headers = await buildMediaAuthHeaders(safeId);
   const totalBytes = Math.max(1, blob.size);
   const totalChunks = Math.max(1, Math.ceil(totalBytes / UPLOAD_CHUNK_BYTES));
-  if (totalChunks > 160) {
-    throw new Error('Media file exceeds the ~100 MB hosting upload limit.');
+  if (totalChunks > 220) {
+    throw new Error('File exceeds the ~150 MB hosting upload limit.');
   }
 
   for (let index = 0; index < totalChunks; index++) {
@@ -190,6 +191,58 @@ export async function uploadVideoToFirestore(
   );
   missingVideoCache.delete(videoId);
   return localUrl;
+}
+
+/**
+ * Validates and uploads an Android .apk package directly to hosting storage in
+ * 768 KB chunks for customer download.
+ */
+export async function uploadApkToHosting(
+  apkId: string,
+  file: File,
+  onProgress?: (percent: number) => void,
+): Promise<{fileId: string; fileName: string; sizeBytes: number}> {
+  const safeId = apkId.trim();
+  if (!/^apk_[a-zA-Z0-9_-]{6,120}$/.test(safeId)) {
+    throw new Error('Invalid APK file identifier.');
+  }
+  const rawName = (file.name || 'app-release.apk').trim();
+  if (!rawName.toLowerCase().endsWith('.apk')) {
+    throw new Error('Please choose a valid .apk file.');
+  }
+  if (file.size <= 4) {
+    throw new Error('Selected APK file is empty or unreadable.');
+  }
+  if (file.size > MAX_APK_BYTES) {
+    throw new Error('APK file is too large for hosting storage (max 150 MB).');
+  }
+
+  const headerBytes = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+  const isZipApk =
+    headerBytes.length >= 4 &&
+    headerBytes[0] === 0x50 &&
+    headerBytes[1] === 0x4b &&
+    headerBytes[2] === 0x03 &&
+    headerBytes[3] === 0x04;
+  if (!isZipApk) {
+    throw new Error(
+      'Invalid APK file signature. Please upload a valid compiled Android .apk file.',
+    );
+  }
+
+  await uploadBlobChunksToHosting(
+    safeId,
+    file,
+    'application/vnd.android.package-archive',
+    rawName,
+    onProgress,
+  );
+
+  return {
+    fileId: safeId,
+    fileName: rawName,
+    sizeBytes: file.size,
+  };
 }
 
 /**

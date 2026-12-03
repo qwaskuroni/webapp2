@@ -18,6 +18,7 @@ const APPLET_CONFIG_FILE = path.join(__dirname, 'firebase-applet-config.json');
 
 const STORE_DIR = path.join(__dirname, 'data', 'hosting-store');
 const ADMIN_AUTH_FILE = path.join(STORE_DIR, 'admin-auth.json');
+const APK_CONFIG_FILE = path.join(STORE_DIR, 'apk_config.json');
 const MEDIA_DIR = path.join(STORE_DIR, 'media');
 const CONV_DIR = path.join(STORE_DIR, 'conversations');
 const SEQ_DIR = path.join(STORE_DIR, 'sequences');
@@ -362,6 +363,96 @@ async function deleteMediaFiles(mediaId: string): Promise<void> {
   }
 }
 
+interface StoredApkConfig {
+  enabled: boolean;
+  fileId: string;
+  fileName: string;
+  appName: string;
+  version: string;
+  releaseNote: string;
+  sizeBytes: number;
+  downloadCount: number;
+  uploadedAt: number;
+  updatedAt: number;
+}
+
+function sanitizeApkFileName(raw: unknown): string {
+  const str = typeof raw === 'string' ? raw.trim() : '';
+  const base = path.basename(str).replace(/[^a-zA-Z0-9._-]/g, '_');
+  const cleaned = base.replace(/^_+|_+$/g, '').slice(0, 140);
+  if (!cleaned) return 'app-release.apk';
+  return cleaned.toLowerCase().endsWith('.apk') ? cleaned : `${cleaned}.apk`;
+}
+
+function defaultApkConfig(): StoredApkConfig {
+  return {
+    enabled: false,
+    fileId: '',
+    fileName: '',
+    appName: '',
+    version: '',
+    releaseNote: '',
+    sizeBytes: 0,
+    downloadCount: 0,
+    uploadedAt: 0,
+    updatedAt: 0,
+  };
+}
+
+async function verifyApkZipSignature(filePath: string): Promise<boolean> {
+  try {
+    const handle = await fs.open(filePath, 'r');
+    try {
+      const header = Buffer.alloc(4);
+      const {bytesRead} = await handle.read(header, 0, 4, 0);
+      return (
+        bytesRead >= 4 &&
+        header[0] === 0x50 &&
+        header[1] === 0x4b &&
+        header[2] === 0x03 &&
+        header[3] === 0x04
+      );
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
+async function readNormalizedApkConfig(): Promise<{
+  config: StoredApkConfig;
+  fileExists: boolean;
+}> {
+  const raw = await readJsonFile<Partial<StoredApkConfig>>(
+    APK_CONFIG_FILE,
+    defaultApkConfig(),
+  );
+  const fileId = sanitizeStr(raw.fileId, 128);
+  let fileExists = false;
+  let actualSize = Math.max(0, Math.round(Number(raw.sizeBytes ?? 0) || 0));
+  if (fileId && isValidId(fileId)) {
+    const st = await fs.stat(path.join(MEDIA_DIR, fileId)).catch(() => null);
+    if (st?.isFile()) {
+      fileExists = true;
+      actualSize = st.size;
+    }
+  }
+  const config: StoredApkConfig = {
+    enabled: Boolean(raw.enabled),
+    fileId: fileExists ? fileId : '',
+    fileName: fileExists ? sanitizeApkFileName(raw.fileName) : '',
+    appName: sanitizeStr(raw.appName, 64),
+    version: sanitizeStr(raw.version, 32),
+    releaseNote: sanitizeStr(raw.releaseNote, 400),
+    sizeBytes: fileExists ? actualSize : 0,
+    downloadCount: Math.max(0, Math.round(Number(raw.downloadCount ?? 0) || 0)),
+    uploadedAt: Math.max(0, Math.round(Number(raw.uploadedAt ?? 0) || 0)),
+    updatedAt: Math.max(0, Math.round(Number(raw.updatedAt ?? 0) || 0)),
+  };
+  return {config, fileExists};
+}
+
 async function startServer(): Promise<void> {
   await ensureStorageDirs();
 
@@ -405,7 +496,7 @@ async function startServer(): Promise<void> {
         if (
           !Number.isInteger(totalChunks) ||
           totalChunks < 1 ||
-          totalChunks > 160 ||
+          totalChunks > 220 ||
           !Number.isInteger(index) ||
           index < 0 ||
           index >= totalChunks
@@ -415,6 +506,21 @@ async function startServer(): Promise<void> {
         }
 
         const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        if (mediaId.startsWith('apk_') && index === 0) {
+          const isZipApk =
+            buf.length >= 4 &&
+            buf[0] === 0x50 &&
+            buf[1] === 0x4b &&
+            buf[2] === 0x03 &&
+            buf[3] === 0x04;
+          if (!isZipApk) {
+            res
+              .status(400)
+              .json({error: 'Invalid APK file signature. Please upload a valid .apk file.'});
+            return;
+          }
+        }
+
         const partPath = path.join(MEDIA_DIR, `${mediaId}.part`);
         const finalPath = path.join(MEDIA_DIR, mediaId);
 
@@ -1518,6 +1624,224 @@ async function startServer(): Promise<void> {
       ok: true,
       adminEmails: cleaned,
     });
+  });
+
+  // 12. Android App (.apk) Upload Management & Customer Auto-Download
+  app.get('/api/apk/info', async (_req, res) => {
+    const {config, fileExists} = await readNormalizedApkConfig();
+    const available = Boolean(config.enabled && fileExists && config.fileId);
+    res.json({
+      available,
+      enabled: config.enabled,
+      fileId: available ? config.fileId : '',
+      fileName: available ? config.fileName : '',
+      appName: config.appName,
+      version: available ? config.version : '',
+      releaseNote: available ? config.releaseNote : '',
+      sizeBytes: available ? config.sizeBytes : 0,
+      downloadCount: config.downloadCount,
+      uploadedAt: available ? config.uploadedAt : 0,
+      updatedAt: config.updatedAt,
+      downloadUrl: available ? `/api/apk/download?v=${config.updatedAt || config.uploadedAt || 1}` : '',
+    });
+  });
+
+  const handleServeApk = async (req: Request, res: Response, isHead: boolean) => {
+    const {config, fileExists} = await readNormalizedApkConfig();
+    if (!config.enabled || !fileExists || !config.fileId) {
+      res.status(404).json({error: 'Android APK is not currently available.'});
+      return;
+    }
+
+    const filePath = path.join(MEDIA_DIR, config.fileId);
+    let stat: fsSync.Stats;
+    try {
+      stat = await fs.stat(filePath);
+      if (!stat.isFile()) {
+        res.status(404).json({error: 'Android APK file not found.'});
+        return;
+      }
+    } catch {
+      res.status(404).json({error: 'Android APK file not found.'});
+      return;
+    }
+
+    const safeName = sanitizeApkFileName(config.fileName);
+    const fileSize = stat.size;
+
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${safeName}"; filename*=UTF-8''${encodeURIComponent(safeName)}`,
+    );
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+
+    if (fileSize === 0) {
+      res.setHeader('Content-Length', '0');
+      res.status(200).end();
+      return;
+    }
+
+    const rangeHeader = req.headers.range;
+    let start = 0;
+    let end = fileSize - 1;
+    let status = 200;
+
+    if (typeof rangeHeader === 'string') {
+      const m = /bytes=(\d*)-(\d*)/i.exec(rangeHeader);
+      if (m) {
+        const reqStart = m[1] !== '' ? Number(m[1]) : null;
+        const reqEnd = m[2] !== '' ? Number(m[2]) : null;
+        if (reqStart === null && reqEnd !== null) {
+          start = Math.max(0, fileSize - reqEnd);
+          end = fileSize - 1;
+        } else {
+          start = reqStart ?? 0;
+          end = reqEnd !== null ? Math.min(fileSize - 1, reqEnd) : fileSize - 1;
+        }
+        if (start > end || start >= fileSize) {
+          res.setHeader('Content-Range', `bytes */${fileSize}`);
+          res.status(416).end();
+          return;
+        }
+        status = 206;
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
+      }
+    }
+
+    const length = end - start + 1;
+    if (!isHead && start === 0 && (length > 1024 || fileSize <= 1024)) {
+      void withLock('apk_config', async () => {
+        const current = await readJsonFile<Partial<StoredApkConfig>>(
+          APK_CONFIG_FILE,
+          defaultApkConfig(),
+        );
+        if (current.fileId === config.fileId) {
+          await writeJsonFile(APK_CONFIG_FILE, {
+            ...current,
+            downloadCount: Math.max(0, Math.round(Number(current.downloadCount ?? 0) || 0)) + 1,
+          });
+        }
+      });
+    }
+
+    res.setHeader('Content-Length', String(length));
+    res.status(status);
+    if (isHead) {
+      res.end();
+      return;
+    }
+
+    const stream = fsSync.createReadStream(filePath, {start, end});
+    stream.on('error', () => {
+      if (!res.headersSent) res.status(500).end();
+      else res.destroy();
+    });
+    stream.pipe(res);
+  };
+
+  app.get('/api/apk/download', (req, res) => {
+    void handleServeApk(req, res, false);
+  });
+  app.head('/api/apk/download', (req, res) => {
+    void handleServeApk(req, res, true);
+  });
+
+  app.get('/api/admin/apk', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const {config, fileExists} = await readNormalizedApkConfig();
+    const available = Boolean(config.enabled && fileExists && config.fileId);
+    res.json({
+      available,
+      ...config,
+      downloadUrl: available ? `/api/apk/download?v=${config.updatedAt || config.uploadedAt || 1}` : '',
+    });
+  });
+
+  app.put('/api/admin/apk', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const nextFileId = sanitizeStr(body.fileId, 128);
+    let actualSize = 0;
+
+    if (nextFileId) {
+      if (!/^apk_[a-zA-Z0-9_-]{6,120}$/.test(nextFileId)) {
+        res.status(400).json({error: 'Invalid APK file identifier.'});
+        return;
+      }
+      const fp = path.join(MEDIA_DIR, nextFileId);
+      const st = await fs.stat(fp).catch(() => null);
+      if (!st?.isFile()) {
+        res.status(400).json({error: 'Uploaded APK file was not found on hosting storage.'});
+        return;
+      }
+      if (!(await verifyApkZipSignature(fp))) {
+        await deleteMediaFiles(nextFileId);
+        res.status(400).json({error: 'Uploaded file is not a valid Android .apk package.'});
+        return;
+      }
+      actualSize = st.size;
+    }
+
+    const result = await withLock('apk_config', async () => {
+      const prev = await readJsonFile<Partial<StoredApkConfig>>(
+        APK_CONFIG_FILE,
+        defaultApkConfig(),
+      );
+      const now = Date.now();
+      const prevFileId = sanitizeStr(prev.fileId, 128);
+      const fileChanged = Boolean(nextFileId && nextFileId !== prevFileId);
+
+      const saved: StoredApkConfig = {
+        enabled: nextFileId ? Boolean(body.enabled ?? true) : false,
+        fileId: nextFileId,
+        fileName: nextFileId ? sanitizeApkFileName(body.fileName || prev.fileName) : '',
+        appName: sanitizeStr(body.appName, 64),
+        version: sanitizeStr(body.version, 32),
+        releaseNote: sanitizeStr(body.releaseNote, 400),
+        sizeBytes: nextFileId ? actualSize : 0,
+        downloadCount: fileChanged
+          ? 0
+          : Math.max(0, Math.round(Number(prev.downloadCount ?? 0) || 0)),
+        uploadedAt: fileChanged
+          ? now
+          : Math.max(0, Math.round(Number(prev.uploadedAt ?? 0) || (nextFileId ? now : 0))),
+        updatedAt: now,
+      };
+      await writeJsonFile(APK_CONFIG_FILE, saved);
+      if (prevFileId && prevFileId !== nextFileId) {
+        await deleteMediaFiles(prevFileId);
+      }
+      return saved;
+    });
+
+    const available = Boolean(result.enabled && result.fileId);
+    res.json({
+      available,
+      ...result,
+      downloadUrl: available ? `/api/apk/download?v=${result.updatedAt || result.uploadedAt || 1}` : '',
+    });
+  });
+
+  app.delete('/api/admin/apk', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    await withLock('apk_config', async () => {
+      const prev = await readJsonFile<Partial<StoredApkConfig>>(
+        APK_CONFIG_FILE,
+        defaultApkConfig(),
+      );
+      const prevFileId = sanitizeStr(prev.fileId, 128);
+      if (prevFileId) {
+        await deleteMediaFiles(prevFileId);
+      }
+      await writeJsonFile(APK_CONFIG_FILE, {
+        ...defaultApkConfig(),
+        updatedAt: Date.now(),
+      });
+    });
+    res.json({ok: true});
   });
 
   app.use('/api', (req, res) => {

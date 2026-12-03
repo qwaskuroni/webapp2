@@ -160,6 +160,21 @@ export interface BrandProfile {
   appIconDataUrl: string;
 }
 
+export interface AndroidApkConfig {
+  available: boolean;
+  enabled: boolean;
+  fileId: string;
+  fileName: string;
+  appName: string;
+  version: string;
+  releaseNote: string;
+  sizeBytes: number;
+  downloadCount: number;
+  uploadedAt: number;
+  updatedAt: number;
+  downloadUrl: string;
+}
+
 export interface HostingStorageStats {
   backend: string;
   runtime: string;
@@ -232,6 +247,21 @@ export interface MessagingService {
     listener: (profile: BrandProfile) => void,
   ): UnsubscribeFn;
   saveBrandProfile(profile: BrandProfile): Promise<BrandProfile>;
+  getPublicApkInfo(): Promise<AndroidApkConfig>;
+  subscribeAndroidApkInfo(
+    listener: (info: AndroidApkConfig) => void,
+  ): UnsubscribeFn;
+  getAdminApkConfig(): Promise<AndroidApkConfig>;
+  saveAdminApkConfig(input: {
+    enabled: boolean;
+    fileId: string;
+    fileName: string;
+    appName: string;
+    version: string;
+    releaseNote: string;
+    sizeBytes: number;
+  }): Promise<AndroidApkConfig>;
+  deleteAdminApk(): Promise<void>;
   recordPwaInstall(
     platform: PwaInstallPlatform,
     source: PwaInstallSource,

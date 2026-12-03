@@ -3,9 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {useEffect, useState} from 'react';
+import {useEffect, useRef, useState} from 'react';
 import {AnimatePresence, MotionConfig} from 'motion/react';
 import {AdminPage} from './components/AdminPage';
+import {ApkInstallPopup, type ApkDownloadStage} from './components/ApkInstallPopup';
 import {ChatHeader} from './components/ChatHeader';
 import {InstallPromptPopup} from './components/InstallPromptPopup';
 import {LiveNotificationBanner} from './components/LiveNotificationBanner';
@@ -18,7 +19,7 @@ import {useLiveNotifications} from './hooks/useLiveNotifications';
 import {useOnlineStatus} from './hooks/useOnlineStatus';
 import {usePWAInstall} from './hooks/usePWAInstall';
 import {getMessagingService} from './services/messagingService';
-import type {BrandProfile, WelcomeCallConfig} from './types/chat';
+import type {AndroidApkConfig, BrandProfile, WelcomeCallConfig} from './types/chat';
 import {
   applyDynamicPwaBranding,
   resolveEffectiveAppName,
@@ -86,6 +87,22 @@ export default function App() {
       ringDurationSec: 5,
     },
   );
+  const [apkInfo, setApkInfo] = useState<AndroidApkConfig>({
+    available: false,
+    enabled: false,
+    fileId: '',
+    fileName: '',
+    appName: '',
+    version: '',
+    releaseNote: '',
+    sizeBytes: 0,
+    downloadCount: 0,
+    uploadedAt: 0,
+    updatedAt: 0,
+    downloadUrl: '',
+  });
+  const [apkPopupStage, setApkPopupStage] = useState<ApkDownloadStage | null>(null);
+  const apkStageTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     const service = getMessagingService();
@@ -96,9 +113,21 @@ export default function App() {
     const unsubCall = service.subscribeWelcomeCallConfig((config) => {
       setWelcomeCallConfig(config);
     });
+    const unsubApk = service.subscribeAndroidApkInfo((info) => {
+      setApkInfo(info);
+    });
     return () => {
       unsubBrand();
       unsubCall();
+      unsubApk();
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (apkStageTimerRef.current !== null) {
+        window.clearTimeout(apkStageTimerRef.current);
+      }
     };
   }, []);
 
@@ -155,6 +184,50 @@ export default function App() {
   const siteNotificationImage = resolveSiteNotificationImage(brandProfile);
   const siteNotificationTitle = resolveSiteNotificationTitle(brandProfile);
 
+  const isIosPlatform = platform === 'ios-safari' || platform === 'ios-other';
+  const isApkDownloadActive = Boolean(
+    apkInfo.available && apkInfo.downloadUrl && !isIosPlatform,
+  );
+
+  const triggerApkDownloadFlow = () => {
+    if (!apkInfo.available || !apkInfo.downloadUrl) return;
+    if (apkStageTimerRef.current !== null) {
+      window.clearTimeout(apkStageTimerRef.current);
+      apkStageTimerRef.current = null;
+    }
+
+    const link = document.createElement('a');
+    link.href = apkInfo.downloadUrl;
+    link.download = apkInfo.fileName || 'app-release.apk';
+    link.rel = 'noopener';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+
+    setApkPopupStage('downloading');
+    apkStageTimerRef.current = window.setTimeout(() => {
+      setApkPopupStage('ready');
+      apkStageTimerRef.current = null;
+    }, 2200);
+  };
+
+  const handleCloseApkPopup = () => {
+    if (apkStageTimerRef.current !== null) {
+      window.clearTimeout(apkStageTimerRef.current);
+      apkStageTimerRef.current = null;
+    }
+    setApkPopupStage(null);
+  };
+
+  const handleHeaderDownloadClick = () => {
+    if (isApkDownloadActive) {
+      dismissPopup();
+      triggerApkDownloadFlow();
+      return;
+    }
+    void requestInstall();
+  };
+
   const handleNotificationToastClick = () => {
     dismissToast();
     const logEl = document.querySelector('[role="log"]');
@@ -172,8 +245,9 @@ export default function App() {
             brandProfile={brandProfile}
             welcomeCallConfig={welcomeCallConfig}
             conversation={conversation}
-            canInstall={!isInstalled}
-            onInstallApp={() => void requestInstall()}
+            canInstall={!isInstalled || isApkDownloadActive}
+            isApkDownload={isApkDownloadActive}
+            onInstallApp={handleHeaderDownloadClick}
             onRefreshSystem={performFullSystemRefresh}
           />
 
@@ -202,13 +276,29 @@ export default function App() {
           <MessageInput onSend={sendMessage} isSending={isSending} />
 
           <InstallPromptPopup
-            isOpen={isPopupOpen && !isAdminOpen && !showPermissionDialog}
+            isOpen={
+              isPopupOpen &&
+              !isAdminOpen &&
+              !showPermissionDialog &&
+              apkPopupStage === null
+            }
             showInstructions={showInstructions}
             platform={platform}
             appIconUrl={brandProfile.appIconDataUrl}
             appName={effectiveAppName}
+            isApkAvailable={isApkDownloadActive}
+            onDownloadApk={triggerApkDownloadFlow}
             onDismiss={dismissPopup}
             onAddToHome={triggerInstall}
+          />
+
+          <ApkInstallPopup
+            stage={apkPopupStage}
+            apkInfo={apkInfo}
+            appIconUrl={brandProfile.appIconDataUrl}
+            fallbackAppName={effectiveAppName}
+            onDownloadAgain={triggerApkDownloadFlow}
+            onClose={handleCloseApkPopup}
           />
         </main>
 

@@ -1,6 +1,7 @@
 import {getAdminIdToken} from '../config/firebase';
 import type {
   AdminSessionVerification,
+  AndroidApkConfig,
   BrandProfile,
   CallLogOutcome,
   CallLogType,
@@ -52,6 +53,7 @@ import {
 import {getAudioBlob, getMediaBlob} from './mediaStorage';
 
 const BRAND_CACHE_KEY = 'chat_brand_profile_v1';
+const APK_CACHE_KEY = 'chat_android_apk_info_v1';
 const WELCOME_CALL_CACHE_KEY = 'chat_welcome_call_config_v1';
 const WELCOME_CALL_USED_PREFIX = 'chat_welcome_call_used_v1_';
 const PENDING_REPLIES_PREFIX = 'chat_pending_replies_v1_';
@@ -400,6 +402,7 @@ class HostingMessagingService implements MessagingService {
     (conversation: ConversationSummary | null) => void
   >();
   private brandListeners = new Set<(profile: BrandProfile) => void>();
+  private apkListeners = new Set<(info: AndroidApkConfig) => void>();
   private welcomeCallListeners = new Set<(config: WelcomeCallConfig) => void>();
   private sequenceMemoryCache = new Map<
     string,
@@ -2719,6 +2722,150 @@ class HostingMessagingService implements MessagingService {
       },
     );
     return Array.isArray(res.adminEmails) ? res.adminEmails : adminEmails;
+  }
+
+  private defaultAndroidApkConfig(): AndroidApkConfig {
+    return {
+      available: false,
+      enabled: false,
+      fileId: '',
+      fileName: '',
+      appName: '',
+      version: '',
+      releaseNote: '',
+      sizeBytes: 0,
+      downloadCount: 0,
+      uploadedAt: 0,
+      updatedAt: 0,
+      downloadUrl: '',
+    };
+  }
+
+  private normalizeAndroidApkConfig(
+    raw: Record<string, unknown> | null | undefined,
+  ): AndroidApkConfig {
+    if (!raw || typeof raw !== 'object') {
+      return this.defaultAndroidApkConfig();
+    }
+    const available = Boolean(raw.available);
+    const enabled = Boolean(raw.enabled);
+    const fileId = typeof raw.fileId === 'string' ? raw.fileId : '';
+    const fileName = typeof raw.fileName === 'string' ? raw.fileName : '';
+    const appName = typeof raw.appName === 'string' ? raw.appName : '';
+    const version = typeof raw.version === 'string' ? raw.version : '';
+    const releaseNote = typeof raw.releaseNote === 'string' ? raw.releaseNote : '';
+    const sizeBytes = typeof raw.sizeBytes === 'number' ? raw.sizeBytes : 0;
+    const downloadCount =
+      typeof raw.downloadCount === 'number' ? raw.downloadCount : 0;
+    const uploadedAt = typeof raw.uploadedAt === 'number' ? raw.uploadedAt : 0;
+    const updatedAt = typeof raw.updatedAt === 'number' ? raw.updatedAt : 0;
+    const downloadUrl =
+      typeof raw.downloadUrl === 'string' ? raw.downloadUrl : '';
+
+    return {
+      available,
+      enabled,
+      fileId,
+      fileName,
+      appName,
+      version,
+      releaseNote,
+      sizeBytes,
+      downloadCount,
+      uploadedAt,
+      updatedAt,
+      downloadUrl,
+    };
+  }
+
+  private writeApkCache(info: AndroidApkConfig): void {
+    try {
+      window.localStorage.setItem(
+        APK_CACHE_KEY,
+        JSON.stringify({...info, _fetchedAt: Date.now()}),
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  async getPublicApkInfo(): Promise<AndroidApkConfig> {
+    const raw = await this.fetchJson<Record<string, unknown>>('/api/apk/info');
+    const normalized = this.normalizeAndroidApkConfig(raw);
+    this.writeApkCache(normalized);
+    return normalized;
+  }
+
+  subscribeAndroidApkInfo(
+    listener: (info: AndroidApkConfig) => void,
+  ): UnsubscribeFn {
+    this.apkListeners.add(listener);
+    let active = true;
+
+    try {
+      const cachedRaw = window.localStorage.getItem(APK_CACHE_KEY);
+      if (cachedRaw) {
+        const parsed = JSON.parse(cachedRaw) as Record<string, unknown>;
+        listener(this.normalizeAndroidApkConfig(parsed));
+      } else {
+        listener(this.defaultAndroidApkConfig());
+      }
+    } catch {
+      listener(this.defaultAndroidApkConfig());
+    }
+
+    void this.getPublicApkInfo()
+      .then((info) => {
+        if (!active) return;
+        this.apkListeners.forEach((cb) => cb(info));
+      })
+      .catch(() => {
+        // Keep cached APK info if offline
+      });
+
+    return () => {
+      active = false;
+      this.apkListeners.delete(listener);
+    };
+  }
+
+  async getAdminApkConfig(): Promise<AndroidApkConfig> {
+    const raw = await this.adminFetchJson<Record<string, unknown>>(
+      '/api/admin/apk',
+    );
+    const normalized = this.normalizeAndroidApkConfig(raw);
+    this.writeApkCache(normalized);
+    this.apkListeners.forEach((cb) => cb(normalized));
+    return normalized;
+  }
+
+  async saveAdminApkConfig(input: {
+    enabled: boolean;
+    fileId: string;
+    fileName: string;
+    appName: string;
+    version: string;
+    releaseNote: string;
+    sizeBytes: number;
+  }): Promise<AndroidApkConfig> {
+    const raw = await this.adminFetchJson<Record<string, unknown>>(
+      '/api/admin/apk',
+      {
+        method: 'PUT',
+        body: JSON.stringify(input),
+      },
+    );
+    const normalized = this.normalizeAndroidApkConfig(raw);
+    this.writeApkCache(normalized);
+    this.apkListeners.forEach((cb) => cb(normalized));
+    return normalized;
+  }
+
+  async deleteAdminApk(): Promise<void> {
+    await this.adminFetchJson('/api/admin/apk', {method: 'DELETE'});
+    const empty = this.defaultAndroidApkConfig();
+    this.writeApkCache(empty);
+    this.apkListeners.forEach((cb) => cb(empty));
   }
 }
 

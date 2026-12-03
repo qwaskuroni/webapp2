@@ -13,6 +13,7 @@ const FIREBASE_WEB_API_KEY = 'AIzaSyAB-vZvq4myHSYHX_BFQOGqhmaradmQg4M';
 const FIREBASE_PROJECT_ID = 'gen-lang-client-0798809632';
 const DATA_DIR = __DIR__ . '/data';
 const ADMIN_AUTH_FILE = DATA_DIR . '/admin-auth.json';
+const APK_CONFIG_FILE = DATA_DIR . '/apk_config.json';
 const MEDIA_DIR = DATA_DIR . '/media';
 const CONV_DIR = DATA_DIR . '/conversations';
 const SEQ_DIR = DATA_DIR . '/sequences';
@@ -429,6 +430,74 @@ function deleteMediaFiles(string $mediaId): void
     }
 }
 
+function sanitizeApkFileName($raw): string
+{
+    $str = is_string($raw) ? trim($raw) : '';
+    $base = basename(str_replace('\\', '/', $str));
+    $clean = preg_replace('/[^a-zA-Z0-9._-]/', '_', $base) ?? '';
+    $clean = trim($clean, '_');
+    $clean = substr($clean, 0, 140);
+    if ($clean === '') {
+        return 'app-release.apk';
+    }
+    return str_ends_with(strtolower($clean), '.apk') ? $clean : ($clean . '.apk');
+}
+
+function defaultApkConfig(): array
+{
+    return [
+        'enabled' => false,
+        'fileId' => '',
+        'fileName' => '',
+        'appName' => '',
+        'version' => '',
+        'releaseNote' => '',
+        'sizeBytes' => 0,
+        'downloadCount' => 0,
+        'uploadedAt' => 0,
+        'updatedAt' => 0,
+    ];
+}
+
+function verifyApkZipSignature(string $filePath): bool
+{
+    $fp = @fopen($filePath, 'rb');
+    if (!$fp) {
+        return false;
+    }
+    $bytes = fread($fp, 4);
+    fclose($fp);
+    return is_string($bytes) && strlen($bytes) === 4 && $bytes === "\x50\x4b\x03\x04";
+}
+
+function readNormalizedApkConfig(): array
+{
+    $raw = readJsonFile(APK_CONFIG_FILE, defaultApkConfig());
+    $fileId = trim((string) ($raw['fileId'] ?? ''));
+    $fileExists = false;
+    $actualSize = max(0, (int) round((float) ($raw['sizeBytes'] ?? 0)));
+    if ($fileId !== '' && isValidId($fileId)) {
+        $fp = MEDIA_DIR . '/' . $fileId;
+        if (is_file($fp)) {
+            $fileExists = true;
+            $actualSize = (int) filesize($fp);
+        }
+    }
+    $config = [
+        'enabled' => !empty($raw['enabled']),
+        'fileId' => $fileExists ? $fileId : '',
+        'fileName' => $fileExists ? sanitizeApkFileName($raw['fileName'] ?? '') : '',
+        'appName' => mb_substr(trim((string) ($raw['appName'] ?? '')), 0, 64),
+        'version' => mb_substr(trim((string) ($raw['version'] ?? '')), 0, 32),
+        'releaseNote' => mb_substr(trim((string) ($raw['releaseNote'] ?? '')), 0, 400),
+        'sizeBytes' => $fileExists ? $actualSize : 0,
+        'downloadCount' => max(0, (int) round((float) ($raw['downloadCount'] ?? 0))),
+        'uploadedAt' => max(0, (int) round((float) ($raw['uploadedAt'] ?? 0))),
+        'updatedAt' => max(0, (int) round((float) ($raw['updatedAt'] ?? 0))),
+    ];
+    return ['config' => $config, 'fileExists' => $fileExists];
+}
+
 function formatCallSummaryText(string $callType, int $durationSec, string $outcome): string
 {
     $label = $callType === 'video' ? 'Video call' : 'Voice call';
@@ -816,7 +885,7 @@ if ($method === 'POST' && $route === '/media/upload-chunk') {
     if (!$isCustomerVoice) {
         requireAdmin();
     }
-    if ($totalChunks < 1 || $totalChunks > 160 || $index < 0 || $index >= $totalChunks) {
+    if ($totalChunks < 1 || $totalChunks > 220 || $index < 0 || $index >= $totalChunks) {
         sendJson(400, ['error' => 'Invalid chunk parameters.']);
     }
 
@@ -826,6 +895,11 @@ if ($method === 'POST' && $route === '/media/upload-chunk') {
     }
     if (strlen($rawChunk) > 2 * 1024 * 1024) {
         sendJson(413, ['error' => 'Chunk exceeds 2 MB limit.']);
+    }
+    if (str_starts_with($mediaId, 'apk_') && $index === 0) {
+        if (strlen($rawChunk) < 4 || substr($rawChunk, 0, 4) !== "\x50\x4b\x03\x04") {
+            sendJson(400, ['error' => 'Invalid APK file signature. Please upload a valid .apk file.']);
+        }
     }
 
     $partPath = MEDIA_DIR . '/' . $mediaId . '.part';
@@ -1445,6 +1519,205 @@ if (($method === 'PUT' || $method === 'POST') && $route === '/admin/authorized-e
         'ok' => true,
         'adminEmails' => $cleaned,
     ]);
+}
+
+// 12. Android App (.apk) Upload Management & Customer Auto-Download
+if ($method === 'GET' && $route === '/apk/info') {
+    $norm = readNormalizedApkConfig();
+    $cfg = $norm['config'];
+    $available = !empty($cfg['enabled']) && !empty($norm['fileExists']) && $cfg['fileId'] !== '';
+    $verStamp = (int) ($cfg['updatedAt'] ?: ($cfg['uploadedAt'] ?: 1));
+    sendJson(200, [
+        'available' => $available,
+        'enabled' => (bool) $cfg['enabled'],
+        'fileId' => $available ? $cfg['fileId'] : '',
+        'fileName' => $available ? $cfg['fileName'] : '',
+        'appName' => $cfg['appName'],
+        'version' => $available ? $cfg['version'] : '',
+        'releaseNote' => $available ? $cfg['releaseNote'] : '',
+        'sizeBytes' => $available ? $cfg['sizeBytes'] : 0,
+        'downloadCount' => $cfg['downloadCount'],
+        'uploadedAt' => $available ? $cfg['uploadedAt'] : 0,
+        'updatedAt' => $cfg['updatedAt'],
+        'downloadUrl' => $available ? ('/api/apk/download?v=' . $verStamp) : '',
+    ]);
+}
+
+if (($method === 'GET' || $method === 'HEAD') && $route === '/apk/download') {
+    $isHead = $method === 'HEAD';
+    $norm = readNormalizedApkConfig();
+    $cfg = $norm['config'];
+    if (empty($cfg['enabled']) || empty($norm['fileExists']) || $cfg['fileId'] === '') {
+        sendJson(404, ['error' => 'Android APK is not currently available.']);
+    }
+    $filePath = MEDIA_DIR . '/' . $cfg['fileId'];
+    if (!is_file($filePath)) {
+        sendJson(404, ['error' => 'Android APK file not found.']);
+    }
+
+    if (function_exists('ini_set')) {
+        @ini_set('zlib.output_compression', 'Off');
+    }
+    if (function_exists('apache_setenv')) {
+        @apache_setenv('no-gzip', '1');
+    }
+
+    $safeName = sanitizeApkFileName($cfg['fileName']);
+    $fileSize = (int) filesize($filePath);
+
+    header('Accept-Ranges: bytes');
+    header('Content-Type: application/vnd.android.package-archive');
+    header('Content-Disposition: attachment; filename="' . $safeName . '"; filename*=UTF-8\'\'' . rawurlencode($safeName));
+    header('X-Content-Type-Options: nosniff');
+    header('Cache-Control: no-store, no-cache, must-revalidate');
+
+    if ($fileSize === 0) {
+        header('Content-Length: 0');
+        http_response_code(200);
+        exit;
+    }
+
+    $rangeHeader = $_SERVER['HTTP_RANGE'] ?? '';
+    $start = 0;
+    $end = $fileSize - 1;
+    $status = 200;
+
+    if (is_string($rangeHeader) && preg_match('/bytes=(\d*)-(\d*)/i', $rangeHeader, $m)) {
+        $reqStart = $m[1] !== '' ? (int) $m[1] : null;
+        $reqEnd = $m[2] !== '' ? (int) $m[2] : null;
+        if ($reqStart === null && $reqEnd !== null) {
+            $start = max(0, $fileSize - $reqEnd);
+            $end = $fileSize - 1;
+        } else {
+            $start = $reqStart ?? 0;
+            $end = $reqEnd !== null ? min($fileSize - 1, $reqEnd) : ($fileSize - 1);
+        }
+        if ($start > $end || $start >= $fileSize) {
+            header("Content-Range: bytes */{$fileSize}");
+            http_response_code(416);
+            exit;
+        }
+        $status = 206;
+        header("Content-Range: bytes {$start}-{$end}/{$fileSize}");
+    }
+
+    $length = $end - $start + 1;
+    if (!$isHead && $start === 0 && ($length > 1024 || $fileSize <= 1024)) {
+        withFileLock('apk_config', function () use ($cfg) {
+            $latest = readJsonFile(APK_CONFIG_FILE, defaultApkConfig());
+            if (($latest['fileId'] ?? '') === $cfg['fileId']) {
+                $latest['downloadCount'] = max(0, (int) ($latest['downloadCount'] ?? 0)) + 1;
+                writeJsonFile(APK_CONFIG_FILE, $latest);
+            }
+        });
+    }
+
+    header('Content-Length: ' . $length);
+    http_response_code($status);
+    if ($isHead) {
+        exit;
+    }
+
+    $fp = @fopen($filePath, 'rb');
+    if (!$fp) {
+        exit;
+    }
+    @set_time_limit(0);
+    fseek($fp, $start);
+    $remaining = $length;
+    $chunkSize = 65536;
+    while ($remaining > 0 && !feof($fp) && !connection_aborted()) {
+        $readLen = min($chunkSize, $remaining);
+        $buf = fread($fp, $readLen);
+        if ($buf === false || $buf === '') {
+            break;
+        }
+        echo $buf;
+        $remaining -= strlen($buf);
+    }
+    fclose($fp);
+    exit;
+}
+
+if ($method === 'GET' && $route === '/admin/apk') {
+    requireAdmin();
+    $norm = readNormalizedApkConfig();
+    $cfg = $norm['config'];
+    $available = !empty($cfg['enabled']) && !empty($norm['fileExists']) && $cfg['fileId'] !== '';
+    $verStamp = (int) ($cfg['updatedAt'] ?: ($cfg['uploadedAt'] ?: 1));
+    sendJson(200, array_merge($cfg, [
+        'available' => $available,
+        'downloadUrl' => $available ? ('/api/apk/download?v=' . $verStamp) : '',
+    ]));
+}
+
+if (($method === 'PUT' || $method === 'POST') && $route === '/admin/apk') {
+    requireAdmin();
+    $body = readJsonBody();
+    $nextFileId = trim((string) ($body['fileId'] ?? ''));
+    $actualSize = 0;
+
+    if ($nextFileId !== '') {
+        if (!preg_match('/^apk_[a-zA-Z0-9_-]{6,120}$/', $nextFileId)) {
+            sendJson(400, ['error' => 'Invalid APK file identifier.']);
+        }
+        $fp = MEDIA_DIR . '/' . $nextFileId;
+        if (!is_file($fp)) {
+            sendJson(400, ['error' => 'Uploaded APK file was not found on hosting storage.']);
+        }
+        if (!verifyApkZipSignature($fp)) {
+            deleteMediaFiles($nextFileId);
+            sendJson(400, ['error' => 'Uploaded file is not a valid Android .apk package.']);
+        }
+        $actualSize = (int) filesize($fp);
+    }
+
+    $saved = withFileLock('apk_config', function () use ($body, $nextFileId, $actualSize) {
+        $prev = readJsonFile(APK_CONFIG_FILE, defaultApkConfig());
+        $now = nowMs();
+        $prevFileId = trim((string) ($prev['fileId'] ?? ''));
+        $fileChanged = $nextFileId !== '' && $nextFileId !== $prevFileId;
+
+        $next = [
+            'enabled' => $nextFileId !== '' ? (bool) ($body['enabled'] ?? true) : false,
+            'fileId' => $nextFileId,
+            'fileName' => $nextFileId !== '' ? sanitizeApkFileName($body['fileName'] ?? ($prev['fileName'] ?? '')) : '',
+            'appName' => mb_substr(trim((string) ($body['appName'] ?? '')), 0, 64),
+            'version' => mb_substr(trim((string) ($body['version'] ?? '')), 0, 32),
+            'releaseNote' => mb_substr(trim((string) ($body['releaseNote'] ?? '')), 0, 400),
+            'sizeBytes' => $nextFileId !== '' ? $actualSize : 0,
+            'downloadCount' => $fileChanged ? 0 : max(0, (int) ($prev['downloadCount'] ?? 0)),
+            'uploadedAt' => $fileChanged ? $now : max(0, (int) ($prev['uploadedAt'] ?? ($nextFileId !== '' ? $now : 0))),
+            'updatedAt' => $now,
+        ];
+        writeJsonFile(APK_CONFIG_FILE, $next);
+        if ($prevFileId !== '' && $prevFileId !== $nextFileId) {
+            deleteMediaFiles($prevFileId);
+        }
+        return $next;
+    });
+
+    $available = !empty($saved['enabled']) && $saved['fileId'] !== '';
+    $verStamp = (int) ($saved['updatedAt'] ?: ($saved['uploadedAt'] ?: 1));
+    sendJson(200, array_merge($saved, [
+        'available' => $available,
+        'downloadUrl' => $available ? ('/api/apk/download?v=' . $verStamp) : '',
+    ]));
+}
+
+if ($method === 'DELETE' && $route === '/admin/apk') {
+    requireAdmin();
+    withFileLock('apk_config', function () {
+        $prev = readJsonFile(APK_CONFIG_FILE, defaultApkConfig());
+        $prevFileId = trim((string) ($prev['fileId'] ?? ''));
+        if ($prevFileId !== '') {
+            deleteMediaFiles($prevFileId);
+        }
+        $empty = defaultApkConfig();
+        $empty['updatedAt'] = nowMs();
+        writeJsonFile(APK_CONFIG_FILE, $empty);
+    });
+    sendJson(200, ['ok' => true]);
 }
 
 sendJson(404, ['error' => 'API route not found: ' . $route]);

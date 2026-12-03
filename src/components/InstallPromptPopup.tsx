@@ -9,6 +9,8 @@ interface InstallPromptPopupProps {
   platform: BrowserPlatform;
   appIconUrl?: string;
   appName?: string;
+  isApkAvailable?: boolean;
+  onDownloadApk?: () => void;
   onDismiss: () => void;
   onAddToHome: () => void;
 }
@@ -19,6 +21,8 @@ export const InstallPromptPopup: React.FC<InstallPromptPopupProps> = ({
   platform,
   appIconUrl,
   appName,
+  isApkAvailable = false,
+  onDownloadApk,
   onDismiss,
   onAddToHome,
 }) => {
@@ -165,10 +169,19 @@ export const InstallPromptPopup: React.FC<InstallPromptPopupProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={onAddToHome}
+                  onClick={() => {
+                    if (isApkAvailable && onDownloadApk) {
+                      onDismiss();
+                      onDownloadApk();
+                    } else {
+                      onAddToHome();
+                    }
+                  }}
                   className="min-h-[44px] px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] text-[13px] font-semibold text-white transition-all whitespace-nowrap shrink-0"
                 >
-                  Add to Home
+                  {isApkAvailable && onDownloadApk
+                    ? 'Download App (.apk)'
+                    : 'Add to Home'}
                 </button>
               </div>
             )}
