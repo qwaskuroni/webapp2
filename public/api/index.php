@@ -17,7 +17,13 @@ const APK_CONFIG_FILE = DATA_DIR . '/apk_config.json';
 const MEDIA_DIR = DATA_DIR . '/media';
 const CONV_DIR = DATA_DIR . '/conversations';
 const SEQ_DIR = DATA_DIR . '/sequences';
+const DEVICES_DIR = DATA_DIR . '/devices';
+const SESSION_DEVICES_DIR = DATA_DIR . '/session_devices';
+const FCM_TOKEN_INDEX_DIR = DATA_DIR . '/fcm_token_index';
+const FCM_SENT_DIR = DATA_DIR . '/fcm_sent';
 const TOKEN_CACHE_FILE = DATA_DIR . '/.token_cache.json';
+const FCM_OAUTH_CACHE_FILE = DATA_DIR . '/.fcm_oauth_cache.json';
+const FCM_RATE_LIMIT_FILE = DATA_DIR . '/.fcm_rate_limit.json';
 
 const VALID_SEQUENCES = [
     'welcome',
@@ -32,7 +38,16 @@ const VALID_SEQUENCES = [
 
 function ensureStorageDirs(): void
 {
-    foreach ([DATA_DIR, MEDIA_DIR, CONV_DIR, SEQ_DIR] as $dir) {
+    foreach ([
+        DATA_DIR,
+        MEDIA_DIR,
+        CONV_DIR,
+        SEQ_DIR,
+        DEVICES_DIR,
+        SESSION_DEVICES_DIR,
+        FCM_TOKEN_INDEX_DIR,
+        FCM_SENT_DIR,
+    ] as $dir) {
         if (!is_dir($dir)) {
             @mkdir($dir, 0755, true);
         }
@@ -69,6 +84,28 @@ function isValidId(string $id): bool
 function isValidSessionId(string $id): bool
 {
     return (bool) preg_match('/^[a-zA-Z0-9_-]{16,64}$/', $id);
+}
+
+function isValidDeviceId(string $id): bool
+{
+    return (bool) preg_match('/^[a-zA-Z0-9_-]{16,64}$/', $id);
+}
+
+function isValidFcmToken(string $token): bool
+{
+    $len = strlen($token);
+    if ($len < 32 || $len > 512) {
+        return false;
+    }
+    if (preg_match('/[\s\x00-\x1F\x7F]/', $token)) {
+        return false;
+    }
+    return (bool) preg_match('/^[a-zA-Z0-9_.:+\/=-]+$/', $token);
+}
+
+function base64UrlEncode(string $data): string
+{
+    return rtrim(strtr(base64_encode($data), '+/', '-_'), '=');
 }
 
 function nowMs(): int
@@ -496,6 +533,643 @@ function readNormalizedApkConfig(): array
         'updatedAt' => max(0, (int) round((float) ($raw['updatedAt'] ?? 0))),
     ];
     return ['config' => $config, 'fileExists' => $fileExists];
+}
+
+// =========================================================================
+// FCM HTTP v1 & Guest Device Registration Helpers
+// =========================================================================
+
+function deviceFilePath(string $deviceId): string
+{
+    return DEVICES_DIR . '/' . $deviceId . '.json';
+}
+
+function sessionDevicesFilePath(string $sessionId): string
+{
+    return SESSION_DEVICES_DIR . '/' . $sessionId . '.json';
+}
+
+function fcmTokenIndexPath(string $fcmToken): string
+{
+    return FCM_TOKEN_INDEX_DIR . '/' . hash('sha256', $fcmToken) . '.json';
+}
+
+function fcmSentFilePath(string $sessionId): string
+{
+    return FCM_SENT_DIR . '/' . $sessionId . '.json';
+}
+
+function isPathInsideWebRoot(string $candidatePath): bool
+{
+    $realCandidate = @realpath($candidatePath);
+    if ($realCandidate === false) {
+        return false;
+    }
+    $normTarget = str_replace('\\', '/', $realCandidate);
+
+    $webRoots = [dirname(__DIR__)];
+    if (!empty($_SERVER['DOCUMENT_ROOT']) && is_string($_SERVER['DOCUMENT_ROOT'])) {
+        $webRoots[] = $_SERVER['DOCUMENT_ROOT'];
+    }
+
+    foreach ($webRoots as $root) {
+        $realRoot = @realpath($root);
+        if ($realRoot === false) {
+            continue;
+        }
+        $normRoot = rtrim(str_replace('\\', '/', $realRoot), '/');
+        if ($normTarget === $normRoot || str_starts_with($normTarget, $normRoot . '/')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function parseValidatedServiceAccountJson(string $rawJson): ?array
+{
+    $decoded = json_decode($rawJson, true);
+    if (!is_array($decoded)) {
+        return null;
+    }
+    if (($decoded['type'] ?? '') !== 'service_account') {
+        return null;
+    }
+    $clientEmail = trim((string) ($decoded['client_email'] ?? ''));
+    $privateKey = (string) ($decoded['private_key'] ?? '');
+    $projectId = trim((string) ($decoded['project_id'] ?? ''));
+    if ($clientEmail === '' || $privateKey === '' || !str_contains($privateKey, 'PRIVATE KEY')) {
+        return null;
+    }
+    return [
+        'project_id' => $projectId !== '' ? $projectId : FIREBASE_PROJECT_ID,
+        'client_email' => $clientEmail,
+        'private_key' => $privateKey,
+        'token_uri' => trim((string) ($decoded['token_uri'] ?? '')) ?: 'https://oauth2.googleapis.com/token',
+    ];
+}
+
+function loadFirebaseServiceAccount(): array
+{
+    $envJson = getenv('FCM_SERVICE_ACCOUNT_JSON');
+    if ((!is_string($envJson) || trim($envJson) === '') && !empty($_SERVER['FCM_SERVICE_ACCOUNT_JSON'])) {
+        $envJson = (string) $_SERVER['FCM_SERVICE_ACCOUNT_JSON'];
+    }
+    if (is_string($envJson) && trim($envJson) !== '') {
+        $parsed = parseValidatedServiceAccountJson($envJson);
+        if ($parsed !== null) {
+            return ['credentials' => $parsed, 'source' => 'env_json'];
+        }
+    }
+
+    $candidates = [];
+    $envPath = getenv('FCM_SERVICE_ACCOUNT_PATH');
+    if ((!is_string($envPath) || trim($envPath) === '') && !empty($_SERVER['FCM_SERVICE_ACCOUNT_PATH'])) {
+        $envPath = (string) $_SERVER['FCM_SERVICE_ACCOUNT_PATH'];
+    }
+    if (is_string($envPath) && trim($envPath) !== '') {
+        $candidates[] = ['path' => trim($envPath), 'source' => 'env_path'];
+    }
+
+    $parentAboveWebRoot = dirname(__DIR__, 2);
+    $candidates[] = ['path' => $parentAboveWebRoot . '/pingza-private/firebase-service-account.json', 'source' => 'private_dir'];
+    $candidates[] = ['path' => $parentAboveWebRoot . '/private/firebase-service-account.json', 'source' => 'private_dir'];
+    $candidates[] = ['path' => $parentAboveWebRoot . '/.secrets/firebase-service-account.json', 'source' => 'private_dir'];
+
+    if (!empty($_SERVER['DOCUMENT_ROOT']) && is_string($_SERVER['DOCUMENT_ROOT'])) {
+        $docParent = dirname(rtrim($_SERVER['DOCUMENT_ROOT'], '/\\'));
+        $candidates[] = ['path' => $docParent . '/pingza-private/firebase-service-account.json', 'source' => 'private_dir'];
+        $candidates[] = ['path' => $docParent . '/private/firebase-service-account.json', 'source' => 'private_dir'];
+    }
+
+    foreach ($candidates as $item) {
+        $path = $item['path'];
+        if (!is_file($path)) {
+            continue;
+        }
+        // Strictly refuse credentials located anywhere inside public_html / webroot
+        if (isPathInsideWebRoot($path)) {
+            continue;
+        }
+        $raw = @file_get_contents($path);
+        if (!is_string($raw) || $raw === '') {
+            continue;
+        }
+        $parsed = parseValidatedServiceAccountJson($raw);
+        if ($parsed !== null) {
+            return ['credentials' => $parsed, 'source' => $item['source']];
+        }
+    }
+
+    return ['credentials' => null, 'source' => 'missing'];
+}
+
+function getFcmAccessToken(array $sa, bool $forceRefresh = false): ?string
+{
+    if (!function_exists('openssl_sign')) {
+        return null;
+    }
+
+    $now = time();
+    if (!$forceRefresh) {
+        $cached = readJsonFile(FCM_OAUTH_CACHE_FILE, []);
+        if (
+            is_string($cached['accessToken'] ?? null) &&
+            $cached['accessToken'] !== '' &&
+            ($cached['clientEmail'] ?? '') === $sa['client_email'] &&
+            (int) ($cached['expiresAt'] ?? 0) > ($now + 60)
+        ) {
+            return $cached['accessToken'];
+        }
+    }
+
+    return withFileLock('fcm_oauth', function () use ($sa, $forceRefresh) {
+        $nowInner = time();
+        if (!$forceRefresh) {
+            $cached = readJsonFile(FCM_OAUTH_CACHE_FILE, []);
+            if (
+                is_string($cached['accessToken'] ?? null) &&
+                $cached['accessToken'] !== '' &&
+                ($cached['clientEmail'] ?? '') === $sa['client_email'] &&
+                (int) ($cached['expiresAt'] ?? 0) > ($nowInner + 60)
+            ) {
+                return $cached['accessToken'];
+            }
+        }
+
+        $header = base64UrlEncode(json_encode(['alg' => 'RS256', 'typ' => 'JWT']));
+        $claims = base64UrlEncode(json_encode([
+            'iss' => $sa['client_email'],
+            'scope' => 'https://www.googleapis.com/auth/firebase.messaging',
+            'aud' => $sa['token_uri'],
+            'iat' => $nowInner,
+            'exp' => $nowInner + 3600,
+        ]));
+        $signingInput = $header . '.' . $claims;
+        $signature = '';
+        $signedOk = @openssl_sign($signingInput, $signature, $sa['private_key'], OPENSSL_ALGO_SHA256);
+        if (!$signedOk || $signature === '') {
+            return null;
+        }
+
+        $jwt = $signingInput . '.' . base64UrlEncode($signature);
+        $postBody = http_build_query([
+            'grant_type' => 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+            'assertion' => $jwt,
+        ]);
+
+        $resBody = null;
+        $httpCode = 0;
+
+        if (function_exists('curl_init')) {
+            $ch = curl_init($sa['token_uri']);
+            curl_setopt_array($ch, [
+                CURLOPT_POST => true,
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_HTTPHEADER => ['Content-Type: application/x-www-form-urlencoded'],
+                CURLOPT_POSTFIELDS => $postBody,
+                CURLOPT_CONNECTTIMEOUT => 3,
+                CURLOPT_TIMEOUT => 5,
+            ]);
+            $res = curl_exec($ch);
+            $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            curl_close($ch);
+            if (is_string($res)) {
+                $resBody = $res;
+            }
+        } else {
+            $ctx = stream_context_create([
+                'http' => [
+                    'method' => 'POST',
+                    'header' => "Content-Type: application/x-www-form-urlencoded\r\n",
+                    'content' => $postBody,
+                    'timeout' => 5,
+                    'ignore_errors' => true,
+                ],
+            ]);
+            $res = @file_get_contents($sa['token_uri'], false, $ctx);
+            if (is_string($res)) {
+                $resBody = $res;
+                $httpCode = 200;
+            }
+        }
+
+        if (!is_string($resBody) || $httpCode < 200 || $httpCode >= 300) {
+            return null;
+        }
+        $decoded = json_decode($resBody, true);
+        $accessToken = is_string($decoded['access_token'] ?? null) ? $decoded['access_token'] : '';
+        if ($accessToken === '') {
+            return null;
+        }
+        $expiresIn = max(120, (int) ($decoded['expires_in'] ?? 3600));
+        writeJsonFile(FCM_OAUTH_CACHE_FILE, [
+            'clientEmail' => $sa['client_email'],
+            'accessToken' => $accessToken,
+            'expiresAt' => $nowInner + $expiresIn,
+        ]);
+        return $accessToken;
+    });
+}
+
+function attachDeviceToSession(string $sessionId, string $deviceId): void
+{
+    if (!isValidSessionId($sessionId) || !isValidDeviceId($deviceId)) {
+        return;
+    }
+    withFileLock('sdev_' . $sessionId, function () use ($sessionId, $deviceId) {
+        $path = sessionDevicesFilePath($sessionId);
+        $data = readJsonFile($path, ['sessionId' => $sessionId, 'deviceIds' => [], 'updatedAt' => nowMs()]);
+        $ids = is_array($data['deviceIds'] ?? null) ? $data['deviceIds'] : [];
+        $cleaned = [];
+        foreach ($ids as $id) {
+            if (is_string($id) && isValidDeviceId($id) && $id !== $deviceId) {
+                $cleaned[] = $id;
+            }
+        }
+        $cleaned[] = $deviceId;
+        // Keep up to 20 most recent device links per conversation
+        if (count($cleaned) > 20) {
+            $cleaned = array_slice($cleaned, -20);
+        }
+        writeJsonFile($path, [
+            'sessionId' => $sessionId,
+            'deviceIds' => array_values($cleaned),
+            'updatedAt' => nowMs(),
+        ]);
+    });
+}
+
+function detachDeviceFromSession(string $sessionId, string $deviceId): void
+{
+    if (!isValidSessionId($sessionId) || !isValidDeviceId($deviceId)) {
+        return;
+    }
+    withFileLock('sdev_' . $sessionId, function () use ($sessionId, $deviceId) {
+        $path = sessionDevicesFilePath($sessionId);
+        $data = readJsonFile($path, null);
+        if (!is_array($data)) {
+            return;
+        }
+        $ids = is_array($data['deviceIds'] ?? null) ? $data['deviceIds'] : [];
+        $next = array_values(array_filter($ids, static fn($id) => is_string($id) && $id !== $deviceId));
+        if (count($next) === 0) {
+            @unlink($path);
+        } else {
+            writeJsonFile($path, [
+                'sessionId' => $sessionId,
+                'deviceIds' => $next,
+                'updatedAt' => nowMs(),
+            ]);
+        }
+    });
+}
+
+function removeStaleDeviceToken(string $deviceId, string $expectedToken = ''): void
+{
+    if (!isValidDeviceId($deviceId)) {
+        return;
+    }
+    withFileLock('dev_' . $deviceId, function () use ($deviceId, $expectedToken) {
+        $path = deviceFilePath($deviceId);
+        $rec = readJsonFile($path, null);
+        if (!is_array($rec)) {
+            return;
+        }
+        $currentToken = (string) ($rec['fcmToken'] ?? '');
+        if ($expectedToken !== '' && $currentToken !== '' && $currentToken !== $expectedToken) {
+            return;
+        }
+        $linkedSession = (string) ($rec['sessionId'] ?? '');
+        if ($currentToken !== '') {
+            $idxPath = fcmTokenIndexPath($currentToken);
+            $idx = readJsonFile($idxPath, null);
+            if (is_array($idx) && ($idx['deviceId'] ?? '') === $deviceId) {
+                @unlink($idxPath);
+            }
+        }
+        @unlink($path);
+        if ($linkedSession !== '') {
+            detachDeviceFromSession($linkedSession, $deviceId);
+        }
+    });
+}
+
+function checkDeviceRegisterRateLimit(string $deviceId): bool
+{
+    $ip = trim((string) ($_SERVER['REMOTE_ADDR'] ?? 'unknown'));
+    $ipKey = 'ip_' . hash('sha256', $ip);
+    $devKey = 'dev_' . $deviceId;
+    $now = time();
+
+    return (bool) withFileLock('fcm_rate', function () use ($ipKey, $devKey, $now) {
+        $all = readJsonFile(FCM_RATE_LIMIT_FILE, []);
+        $cleaned = [];
+        foreach ($all as $k => $timestamps) {
+            if (!is_array($timestamps)) {
+                continue;
+            }
+            $recent = array_values(array_filter($timestamps, static fn($ts) => is_int($ts) && ($now - $ts) < 60));
+            if (count($recent) > 0) {
+                $cleaned[$k] = $recent;
+            }
+        }
+
+        $ipHits = $cleaned[$ipKey] ?? [];
+        $devHits = $cleaned[$devKey] ?? [];
+        if (count($ipHits) >= 30 || count($devHits) >= 15) {
+            writeJsonFile(FCM_RATE_LIMIT_FILE, $cleaned);
+            return false;
+        }
+
+        $ipHits[] = $now;
+        $devHits[] = $now;
+        $cleaned[$ipKey] = $ipHits;
+        $cleaned[$devKey] = $devHits;
+        writeJsonFile(FCM_RATE_LIMIT_FILE, $cleaned);
+        return true;
+    });
+}
+
+function collectActiveDevicesForSession(string $sessionId): array
+{
+    $sdev = readJsonFile(sessionDevicesFilePath($sessionId), null);
+    if (!is_array($sdev) || empty($sdev['deviceIds']) || !is_array($sdev['deviceIds'])) {
+        return [];
+    }
+
+    $targetsByToken = [];
+    foreach ($sdev['deviceIds'] as $deviceId) {
+        if (!is_string($deviceId) || !isValidDeviceId($deviceId)) {
+            continue;
+        }
+        $rec = readJsonFile(deviceFilePath($deviceId), null);
+        if (!is_array($rec)) {
+            detachDeviceFromSession($sessionId, $deviceId);
+            continue;
+        }
+        if (($rec['sessionId'] ?? '') !== $sessionId) {
+            detachDeviceFromSession($sessionId, $deviceId);
+            continue;
+        }
+        $token = (string) ($rec['fcmToken'] ?? '');
+        if (!isValidFcmToken($token)) {
+            continue;
+        }
+        $updatedAt = (int) ($rec['updatedAt'] ?? 0);
+        if (!isset($targetsByToken[$token]) || $updatedAt >= $targetsByToken[$token]['updatedAt']) {
+            $targetsByToken[$token] = [
+                'deviceId' => $deviceId,
+                'fcmToken' => $token,
+                'deliveryMode' => ($rec['deliveryMode'] ?? 'hybrid') === 'data_only' ? 'data_only' : 'hybrid',
+                'updatedAt' => $updatedAt,
+            ];
+        }
+    }
+    return array_values($targetsByToken);
+}
+
+function isFcmPermanentTokenError(int $httpCode, array $errorPayload): bool
+{
+    $err = is_array($errorPayload['error'] ?? null) ? $errorPayload['error'] : [];
+    $status = strtoupper((string) ($err['status'] ?? ''));
+    $message = strtolower((string) ($err['message'] ?? ''));
+    $errorCodes = [];
+    if (is_array($err['details'] ?? null)) {
+        foreach ($err['details'] as $detail) {
+            if (is_array($detail) && !empty($detail['errorCode'])) {
+                $errorCodes[] = strtoupper((string) $detail['errorCode']);
+            }
+        }
+    }
+
+    if (in_array('UNREGISTERED', $errorCodes, true) || $status === 'NOT_FOUND' || $httpCode === 404) {
+        return true;
+    }
+    if (in_array('SENDER_ID_MISMATCH', $errorCodes, true)) {
+        return true;
+    }
+    if (
+        (in_array('INVALID_ARGUMENT', $errorCodes, true) || $status === 'INVALID_ARGUMENT') &&
+        (str_contains($message, 'registration token') || str_contains($message, 'not a valid fcm'))
+    ) {
+        return true;
+    }
+    return false;
+}
+
+function sendSingleFcmV1Message(string $projectId, string $accessToken, array $payload): array
+{
+    $url = 'https://fcm.googleapis.com/v1/projects/' . rawurlencode($projectId) . '/messages:send';
+    $encoded = json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    if ($encoded === false) {
+        return ['ok' => false, 'httpCode' => 0, 'body' => []];
+    }
+
+    $resBody = '';
+    $httpCode = 0;
+
+    if (function_exists('curl_init')) {
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [
+            CURLOPT_POST => true,
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_HTTPHEADER => [
+                'Authorization: Bearer ' . $accessToken,
+                'Content-Type: application/json; charset=utf-8',
+            ],
+            CURLOPT_POSTFIELDS => $encoded,
+            CURLOPT_CONNECTTIMEOUT => 3,
+            CURLOPT_TIMEOUT => 5,
+        ]);
+        $raw = curl_exec($ch);
+        $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+        if (is_string($raw)) {
+            $resBody = $raw;
+        }
+    } else {
+        $ctx = stream_context_create([
+            'http' => [
+                'method' => 'POST',
+                'header' => "Authorization: Bearer {$accessToken}\r\nContent-Type: application/json; charset=utf-8\r\n",
+                'content' => $encoded,
+                'timeout' => 5,
+                'ignore_errors' => true,
+            ],
+        ]);
+        $raw = @file_get_contents($url, false, $ctx);
+        if (is_string($raw)) {
+            $resBody = $raw;
+            $httpCode = 200;
+            if (isset($http_response_header) && is_array($http_response_header)) {
+                foreach ($http_response_header as $hdr) {
+                    if (preg_match('/^HTTP\/\S+\s+(\d{3})/', $hdr, $hm)) {
+                        $httpCode = (int) $hm[1];
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    $decoded = json_decode($resBody, true);
+    return [
+        'ok' => $httpCode >= 200 && $httpCode < 300,
+        'httpCode' => $httpCode,
+        'body' => is_array($decoded) ? $decoded : [],
+    ];
+}
+
+function dispatchAdminReplyPushNotifications(
+    string $sessionId,
+    array $convSummary,
+    array $msg,
+    string $previewText
+): void {
+    try {
+        $targets = collectActiveDevicesForSession($sessionId);
+        if (count($targets) === 0) {
+            return;
+        }
+
+        $saResult = loadFirebaseServiceAccount();
+        $sa = $saResult['credentials'];
+        if (!is_array($sa)) {
+            return;
+        }
+
+        $msgId = (string) ($msg['id'] ?? '');
+        if ($msgId === '') {
+            return;
+        }
+
+        // Duplicate notification guard per (sessionId, msgId, deviceId)
+        $targetsToSend = withFileLock('fcmsent_' . $sessionId, function () use ($sessionId, $msgId, $targets) {
+            $sentPath = fcmSentFilePath($sessionId);
+            $log = readJsonFile($sentPath, []);
+            $existingEntry = is_array($log[$msgId] ?? null) ? $log[$msgId] : ['deviceIds' => [], 'sentAt' => nowMs()];
+            $alreadySentDevices = is_array($existingEntry['deviceIds'] ?? null) ? $existingEntry['deviceIds'] : [];
+
+            $pending = [];
+            $nextDeviceIds = $alreadySentDevices;
+            foreach ($targets as $t) {
+                if (in_array($t['deviceId'], $alreadySentDevices, true)) {
+                    continue;
+                }
+                $pending[] = $t;
+                $nextDeviceIds[] = $t['deviceId'];
+            }
+
+            if (count($pending) > 0) {
+                $log[$msgId] = [
+                    'deviceIds' => array_values(array_unique($nextDeviceIds)),
+                    'sentAt' => nowMs(),
+                ];
+                if (count($log) > 200) {
+                    $log = array_slice($log, -200, null, true);
+                }
+                writeJsonFile($sentPath, $log);
+            }
+            return $pending;
+        });
+
+        if (!is_array($targetsToSend) || count($targetsToSend) === 0) {
+            return;
+        }
+
+        $accessToken = getFcmAccessToken($sa, false);
+        if (!is_string($accessToken) || $accessToken === '') {
+            return;
+        }
+
+        $branding = readJsonFile(DATA_DIR . '/branding.json', defaultBranding());
+        $senderName = trim((string) ($branding['displayName'] ?? ''))
+            ?: trim((string) ($branding['appName'] ?? ''))
+            ?: 'Pingza';
+        $customerLabel = (string) ($convSummary['customerLabel'] ?? ('Customer ' . strtoupper(substr($sessionId, -4))));
+        $isAudio = !empty($msg['audio']);
+        $bodyPreview = trim($previewText) !== '' ? mb_substr(trim($previewText), 0, 240) : 'New message received';
+        $audioUrl = $isAudio ? (string) ($msg['audio']['url'] ?? '') : '';
+
+        $dataMap = [
+            'type' => 'admin_reply',
+            'messageId' => $msgId,
+            'sessionId' => $sessionId,
+            'customerLabel' => $customerLabel,
+            'sender' => 'remote',
+            'senderName' => mb_substr($senderName, 0, 64),
+            'messageKind' => $isAudio ? 'audio' : 'text',
+            'preview' => $bodyPreview,
+            'audioUrl' => $audioUrl,
+            'timestamp' => (string) ($msg['timestamp'] ?? nowMs()),
+            'clickAction' => 'OPEN_CHAT',
+        ];
+
+        $retriedOauth = false;
+        foreach ($targetsToSend as $target) {
+            $messagePayload = [
+                'token' => $target['fcmToken'],
+                'data' => $dataMap,
+                'android' => [
+                    'priority' => 'HIGH',
+                    'ttl' => '2419200s',
+                ],
+            ];
+
+            // Default hybrid mode: includes notification + android.notification so background/killed Android
+            // reliably displays the push AND foreground/tap receives full data payload.
+            if ($target['deliveryMode'] !== 'data_only') {
+                $messagePayload['notification'] = [
+                    'title' => mb_substr($senderName, 0, 64),
+                    'body' => $bodyPreview,
+                ];
+                $messagePayload['android']['notification'] = [
+                    'channel_id' => 'pingza_messages',
+                    'tag' => 'reply_' . $msgId,
+                    'sound' => 'default',
+                    'default_vibrate_timings' => true,
+                    'notification_priority' => 'PRIORITY_HIGH',
+                    'click_action' => 'OPEN_CHAT',
+                ];
+            }
+
+            $res = sendSingleFcmV1Message($sa['project_id'], $accessToken, ['message' => $messagePayload]);
+
+            if (!$res['ok'] && $res['httpCode'] === 401 && !$retriedOauth) {
+                $retriedOauth = true;
+                $refreshed = getFcmAccessToken($sa, true);
+                if (is_string($refreshed) && $refreshed !== '') {
+                    $accessToken = $refreshed;
+                    $res = sendSingleFcmV1Message($sa['project_id'], $accessToken, ['message' => $messagePayload]);
+                }
+            }
+
+            if ($res['ok']) {
+                withFileLock('dev_' . $target['deviceId'], function () use ($target) {
+                    $rec = readJsonFile(deviceFilePath($target['deviceId']), null);
+                    if (is_array($rec) && ($rec['fcmToken'] ?? '') === $target['fcmToken']) {
+                        $rec['lastSuccessAt'] = nowMs();
+                        unset($rec['lastError'], $rec['lastErrorAt']);
+                        writeJsonFile(deviceFilePath($target['deviceId']), $rec);
+                    }
+                });
+            } elseif (isFcmPermanentTokenError((int) $res['httpCode'], $res['body'])) {
+                removeStaleDeviceToken($target['deviceId'], $target['fcmToken']);
+            } else {
+                $errMsg = (string) ($res['body']['error']['message'] ?? ('HTTP ' . $res['httpCode']));
+                withFileLock('dev_' . $target['deviceId'], function () use ($target, $errMsg) {
+                    $rec = readJsonFile(deviceFilePath($target['deviceId']), null);
+                    if (is_array($rec) && ($rec['fcmToken'] ?? '') === $target['fcmToken']) {
+                        $rec['lastError'] = mb_substr($errMsg, 0, 200);
+                        $rec['lastErrorAt'] = nowMs();
+                        writeJsonFile(deviceFilePath($target['deviceId']), $rec);
+                    }
+                });
+            }
+        }
+    } catch (\Throwable $e) {
+        // Notification errors must never interrupt Admin reply flow
+    }
 }
 
 function formatCallSummaryText(string $callType, int $durationSec, string $outcome): string
@@ -1287,6 +1961,11 @@ if (preg_match('#^/admin/conversations/([a-zA-Z0-9_-]+)$#', $route, $m)) {
                 @unlink($file);
             }
         });
+        // Clean stale message-level dispatch log without sending any notification
+        $sentPath = fcmSentFilePath($sessionId);
+        if (is_file($sentPath)) {
+            @unlink($sentPath);
+        }
         sendJson(200, ['ok' => true]);
     }
 }
@@ -1300,12 +1979,16 @@ if (preg_match('#^/admin/conversations/([a-zA-Z0-9_-]+)/reply$#', $route, $m) &&
     $body = readJsonBody();
     $text = mb_substr(trim((string) ($body['text'] ?? '')), 0, 4000);
     $audioInput = is_array($body['audio'] ?? null) ? $body['audio'] : null;
+    $clientReplyIdRaw = trim((string) ($body['clientReplyId'] ?? ''));
+    $clientReplyId = ($clientReplyIdRaw !== '' && isValidId($clientReplyIdRaw)) ? $clientReplyIdRaw : '';
 
     if ($text === '' && !$audioInput) {
         sendJson(400, ['error' => 'Reply text or audio is required.']);
     }
 
-    $msgId = ($audioInput ? 'admaud_' : 'adm_') . bin2hex(random_bytes(8));
+    $msgId = $clientReplyId !== ''
+        ? $clientReplyId
+        : (($audioInput ? 'admaud_' : 'adm_') . bin2hex(random_bytes(8)));
     $now = nowMs();
     $msg = [
         'id' => $msgId,
@@ -1332,8 +2015,13 @@ if (preg_match('#^/admin/conversations/([a-zA-Z0-9_-]+)/reply$#', $route, $m) &&
         $preview = mb_substr($text, 0, 500);
     }
 
-    $updated = withFileLock('conv_' . $sessionId, function () use ($sessionId, $msg, $preview, $now) {
+    $saveResult = withFileLock('conv_' . $sessionId, function () use ($sessionId, $msg, $preview, $now) {
         $conv = loadConversation($sessionId) ?? createInitialConversation($sessionId);
+        foreach ($conv['messages'] as $existingMsg) {
+            if (($existingMsg['id'] ?? '') === $msg['id']) {
+                return ['conversation' => $conv['summary'], 'message' => $existingMsg, 'isNew' => false];
+            }
+        }
         $conv['messages'][] = $msg;
         $conv['summary']['lastMessageText'] = $preview;
         $conv['summary']['lastSender'] = 'remote';
@@ -1341,10 +2029,19 @@ if (preg_match('#^/admin/conversations/([a-zA-Z0-9_-]+)/reply$#', $route, $m) &&
         $conv['summary']['unreadByAdmin'] = 0;
         $conv['summary']['updatedAt'] = $now;
         writeJsonFile(convFilePath($sessionId), $conv);
-        return $conv['summary'];
+        return ['conversation' => $conv['summary'], 'message' => $msg, 'isNew' => true];
     });
 
-    sendJson(200, ['ok' => true, 'conversation' => $updated, 'message' => $msg]);
+    // Dispatch FCM push only AFTER reply is safely saved to Hosting Storage; failure never fails reply
+    if (!empty($saveResult['isNew'])) {
+        dispatchAdminReplyPushNotifications($sessionId, $saveResult['conversation'], $saveResult['message'], $preview);
+    }
+
+    sendJson(200, [
+        'ok' => true,
+        'conversation' => $saveResult['conversation'],
+        'message' => $saveResult['message'],
+    ]);
 }
 
 if (preg_match('#^/admin/conversations/([a-zA-Z0-9_-]+)/read$#', $route, $m) && $method === 'POST') {
@@ -1718,6 +2415,141 @@ if ($method === 'DELETE' && $route === '/admin/apk') {
         writeJsonFile(APK_CONFIG_FILE, $empty);
     });
     sendJson(200, ['ok' => true]);
+}
+
+// 13. Android Guest Device & FCM Token Registration + Admin FCM Status
+if ($method === 'POST' && $route === '/devices/register') {
+    $body = readJsonBody();
+    $deviceId = trim((string) ($body['deviceId'] ?? ''));
+    $fcmToken = trim((string) ($body['fcmToken'] ?? ''));
+    $requestedSessionId = trim((string) ($body['sessionId'] ?? ''));
+    $appVersion = mb_substr(trim((string) ($body['appVersion'] ?? '')), 0, 32);
+    $platform = ($body['platform'] ?? 'android') === 'android' ? 'android' : 'android';
+    $deliveryMode = ($body['deliveryMode'] ?? 'hybrid') === 'data_only' ? 'data_only' : 'hybrid';
+
+    if (!isValidDeviceId($deviceId)) {
+        sendJson(400, ['error' => 'Invalid deviceId.']);
+    }
+    if (!isValidFcmToken($fcmToken)) {
+        sendJson(400, ['error' => 'Invalid fcmToken.']);
+    }
+    if ($requestedSessionId !== '' && !isValidSessionId($requestedSessionId)) {
+        sendJson(400, ['error' => 'Invalid sessionId.']);
+    }
+    if (!checkDeviceRegisterRateLimit($deviceId)) {
+        sendJson(429, ['error' => 'Too many device registration attempts. Please try again shortly.']);
+    }
+
+    // Deduplicate if the same physical fcmToken was previously associated with a different deviceId
+    $idxPath = fcmTokenIndexPath($fcmToken);
+    $existingIdx = readJsonFile($idxPath, null);
+    if (is_array($existingIdx)) {
+        $prevOwnerDeviceId = (string) ($existingIdx['deviceId'] ?? '');
+        if ($prevOwnerDeviceId !== '' && $prevOwnerDeviceId !== $deviceId && isValidDeviceId($prevOwnerDeviceId)) {
+            removeStaleDeviceToken($prevOwnerDeviceId, $fcmToken);
+        }
+    }
+
+    $saved = withFileLock('dev_' . $deviceId, function () use (
+        $deviceId,
+        $fcmToken,
+        $requestedSessionId,
+        $appVersion,
+        $platform,
+        $deliveryMode
+    ) {
+        $path = deviceFilePath($deviceId);
+        $prev = readJsonFile($path, null);
+        $now = nowMs();
+
+        $prevSessionId = is_array($prev) ? trim((string) ($prev['sessionId'] ?? '')) : '';
+        $prevToken = is_array($prev) ? trim((string) ($prev['fcmToken'] ?? '')) : '';
+
+        // Preserve existing conversation sessionId on background token refresh when sessionId is omitted
+        if ($requestedSessionId !== '') {
+            $effectiveSessionId = $requestedSessionId;
+        } elseif ($prevSessionId !== '' && isValidSessionId($prevSessionId)) {
+            $effectiveSessionId = $prevSessionId;
+        } else {
+            $effectiveSessionId = 'cust_' . bin2hex(random_bytes(16));
+        }
+
+        if ($prevToken !== '' && $prevToken !== $fcmToken) {
+            $oldIdxPath = fcmTokenIndexPath($prevToken);
+            $oldIdx = readJsonFile($oldIdxPath, null);
+            if (is_array($oldIdx) && ($oldIdx['deviceId'] ?? '') === $deviceId) {
+                @unlink($oldIdxPath);
+            }
+        }
+
+        if ($prevSessionId !== '' && $prevSessionId !== $effectiveSessionId) {
+            detachDeviceFromSession($prevSessionId, $deviceId);
+        }
+
+        $record = [
+            'deviceId' => $deviceId,
+            'fcmToken' => $fcmToken,
+            'sessionId' => $effectiveSessionId,
+            'platform' => $platform,
+            'deliveryMode' => $deliveryMode,
+            'appVersion' => $appVersion,
+            'createdAt' => is_array($prev) && !empty($prev['createdAt']) ? (int) $prev['createdAt'] : $now,
+            'updatedAt' => $now,
+        ];
+        if (is_array($prev) && !empty($prev['lastSuccessAt'])) {
+            $record['lastSuccessAt'] = (int) $prev['lastSuccessAt'];
+        }
+
+        writeJsonFile($path, $record);
+        writeJsonFile(fcmTokenIndexPath($fcmToken), [
+            'deviceId' => $deviceId,
+            'sessionId' => $effectiveSessionId,
+            'updatedAt' => $now,
+        ]);
+        attachDeviceToSession($effectiveSessionId, $deviceId);
+
+        return $record;
+    });
+
+    sendJson(200, [
+        'ok' => true,
+        'deviceId' => $saved['deviceId'],
+        'sessionId' => $saved['sessionId'],
+        'platform' => $saved['platform'],
+        'deliveryMode' => $saved['deliveryMode'],
+        'updatedAt' => $saved['updatedAt'],
+    ]);
+}
+
+if ($method === 'POST' && $route === '/devices/unregister') {
+    $body = readJsonBody();
+    $deviceId = trim((string) ($body['deviceId'] ?? ''));
+    $fcmToken = trim((string) ($body['fcmToken'] ?? ''));
+    if (!isValidDeviceId($deviceId)) {
+        sendJson(400, ['error' => 'Invalid deviceId.']);
+    }
+    removeStaleDeviceToken($deviceId, $fcmToken);
+    sendJson(200, ['ok' => true]);
+}
+
+if ($method === 'GET' && $route === '/admin/fcm/status') {
+    requireAdmin();
+    $saResult = loadFirebaseServiceAccount();
+    $sa = $saResult['credentials'];
+    $deviceFiles = glob(DEVICES_DIR . '/*.json') ?: [];
+    $sessionDeviceFiles = glob(SESSION_DEVICES_DIR . '/*.json') ?: [];
+
+    sendJson(200, [
+        'configured' => is_array($sa),
+        'source' => $saResult['source'],
+        'projectId' => is_array($sa) ? $sa['project_id'] : FIREBASE_PROJECT_ID,
+        'phpExtensions' => [
+            'openssl' => function_exists('openssl_sign'),
+            'curl' => function_exists('curl_init'),
+        ],
+        'registeredDevicesCount' => count($deviceFiles),
+        'linkedConversationsCount' => count($sessionDeviceFiles),
+    ]);
 }
 
 sendJson(404, ['error' => 'API route not found: ' . $route]);

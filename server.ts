@@ -22,6 +22,12 @@ const APK_CONFIG_FILE = path.join(STORE_DIR, 'apk_config.json');
 const MEDIA_DIR = path.join(STORE_DIR, 'media');
 const CONV_DIR = path.join(STORE_DIR, 'conversations');
 const SEQ_DIR = path.join(STORE_DIR, 'sequences');
+const DEVICES_DIR = path.join(STORE_DIR, 'devices');
+const SESSION_DEVICES_DIR = path.join(STORE_DIR, 'session_devices');
+const FCM_TOKEN_INDEX_DIR = path.join(STORE_DIR, 'fcm_token_index');
+const FCM_SENT_DIR = path.join(STORE_DIR, 'fcm_sent');
+const FCM_OAUTH_CACHE_FILE = path.join(STORE_DIR, '.fcm_oauth_cache.json');
+const FCM_RATE_LIMIT_FILE = path.join(STORE_DIR, '.fcm_rate_limit.json');
 
 const VALID_SEQUENCES = new Set([
   'welcome',
@@ -56,6 +62,10 @@ async function ensureStorageDirs(): Promise<void> {
     fs.mkdir(MEDIA_DIR, {recursive: true}),
     fs.mkdir(CONV_DIR, {recursive: true}),
     fs.mkdir(SEQ_DIR, {recursive: true}),
+    fs.mkdir(DEVICES_DIR, {recursive: true}),
+    fs.mkdir(SESSION_DEVICES_DIR, {recursive: true}),
+    fs.mkdir(FCM_TOKEN_INDEX_DIR, {recursive: true}),
+    fs.mkdir(FCM_SENT_DIR, {recursive: true}),
   ]);
 }
 
@@ -65,6 +75,24 @@ function isValidId(id: string): boolean {
 
 function isValidSessionId(id: string): boolean {
   return /^[a-zA-Z0-9_-]{16,64}$/.test(id);
+}
+
+function isValidDeviceId(id: string): boolean {
+  return /^[a-zA-Z0-9_-]{16,64}$/.test(id);
+}
+
+function isValidFcmToken(token: string): boolean {
+  if (token.length < 32 || token.length > 512) return false;
+  if (/[\s\x00-\x1f\x7f]/.test(token)) return false;
+  return /^[a-zA-Z0-9_.:+\/=-]+$/.test(token);
+}
+
+function base64UrlEncode(input: Buffer | string): string {
+  return Buffer.from(input)
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '');
 }
 
 function sanitizeStr(value: unknown, maxLen: number): string {
@@ -451,6 +479,577 @@ async function readNormalizedApkConfig(): Promise<{
     updatedAt: Math.max(0, Math.round(Number(raw.updatedAt ?? 0) || 0)),
   };
   return {config, fileExists};
+}
+
+// =========================================================================
+// FCM HTTP v1 & Guest Device Registration Helpers
+// =========================================================================
+
+interface StoredDeviceRecord {
+  deviceId: string;
+  fcmToken: string;
+  sessionId: string;
+  platform: 'android';
+  deliveryMode: 'hybrid' | 'data_only';
+  appVersion: string;
+  createdAt: number;
+  updatedAt: number;
+  lastSuccessAt?: number;
+  lastError?: string;
+  lastErrorAt?: number;
+}
+
+interface ParsedServiceAccount {
+  projectId: string;
+  clientEmail: string;
+  privateKey: string;
+  tokenUri: string;
+}
+
+function deviceFilePath(deviceId: string): string {
+  return path.join(DEVICES_DIR, `${deviceId}.json`);
+}
+
+function sessionDevicesFilePath(sessionId: string): string {
+  return path.join(SESSION_DEVICES_DIR, `${sessionId}.json`);
+}
+
+function fcmTokenIndexPath(fcmToken: string): string {
+  const hash = crypto.createHash('sha256').update(fcmToken).digest('hex');
+  return path.join(FCM_TOKEN_INDEX_DIR, `${hash}.json`);
+}
+
+function fcmSentFilePath(sessionId: string): string {
+  return path.join(FCM_SENT_DIR, `${sessionId}.json`);
+}
+
+async function isPathInsideForbiddenWebDirs(candidatePath: string): Promise<boolean> {
+  try {
+    const resolved = await fs.realpath(candidatePath);
+    const forbiddenDirs = [
+      path.join(__dirname, 'public'),
+      path.join(__dirname, 'dist'),
+      path.join(__dirname, 'src'),
+    ];
+    for (const dir of forbiddenDirs) {
+      const realDir = await fs.realpath(dir).catch(() => null);
+      if (!realDir) continue;
+      if (resolved === realDir || resolved.startsWith(realDir + path.sep)) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function parseValidatedServiceAccountJson(
+  rawJson: string,
+  fallbackProjectId: string,
+): ParsedServiceAccount | null {
+  try {
+    const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+    if (parsed.type !== 'service_account') return null;
+    const clientEmail = sanitizeStr(parsed.client_email, 256);
+    const privateKey = typeof parsed.private_key === 'string' ? parsed.private_key : '';
+    const projectId = sanitizeStr(parsed.project_id, 128) || fallbackProjectId;
+    const tokenUri =
+      sanitizeStr(parsed.token_uri, 256) || 'https://oauth2.googleapis.com/token';
+    if (!clientEmail || !privateKey.includes('PRIVATE KEY')) {
+      return null;
+    }
+    return {projectId, clientEmail, privateKey, tokenUri};
+  } catch {
+    return null;
+  }
+}
+
+async function loadFirebaseServiceAccount(): Promise<{
+  credentials: ParsedServiceAccount | null;
+  source: 'env_json' | 'env_path' | 'private_dir' | 'missing';
+}> {
+  const fallbackProjectId = await getAppletProjectId();
+  const envJson = (process.env.FCM_SERVICE_ACCOUNT_JSON ?? '').trim();
+  if (envJson) {
+    const parsed = parseValidatedServiceAccountJson(envJson, fallbackProjectId);
+    if (parsed) return {credentials: parsed, source: 'env_json'};
+  }
+
+  const candidates: Array<{filePath: string; source: 'env_path' | 'private_dir'}> = [];
+  const envPath = (process.env.FCM_SERVICE_ACCOUNT_PATH ?? '').trim();
+  if (envPath) {
+    candidates.push({filePath: envPath, source: 'env_path'});
+  }
+  const parentAboveRoot = path.resolve(__dirname, '..');
+  candidates.push({
+    filePath: path.join(parentAboveRoot, 'pingza-private', 'firebase-service-account.json'),
+    source: 'private_dir',
+  });
+  candidates.push({
+    filePath: path.join(parentAboveRoot, 'private', 'firebase-service-account.json'),
+    source: 'private_dir',
+  });
+
+  for (const item of candidates) {
+    const stat = await fs.stat(item.filePath).catch(() => null);
+    if (!stat?.isFile()) continue;
+    if (await isPathInsideForbiddenWebDirs(item.filePath)) continue;
+    const raw = await fs.readFile(item.filePath, 'utf-8').catch(() => '');
+    if (!raw) continue;
+    const parsed = parseValidatedServiceAccountJson(raw, fallbackProjectId);
+    if (parsed) return {credentials: parsed, source: item.source};
+  }
+
+  return {credentials: null, source: 'missing'};
+}
+
+async function getFcmAccessToken(
+  sa: ParsedServiceAccount,
+  forceRefresh = false,
+): Promise<string | null> {
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!forceRefresh) {
+    const cached = await readJsonFile<{
+      clientEmail?: string;
+      accessToken?: string;
+      expiresAt?: number;
+    }>(FCM_OAUTH_CACHE_FILE, {});
+    if (
+      cached.accessToken &&
+      cached.clientEmail === sa.clientEmail &&
+      Number(cached.expiresAt || 0) > nowSec + 60
+    ) {
+      return cached.accessToken;
+    }
+  }
+
+  return withLock('fcm_oauth', async () => {
+    const nowInner = Math.floor(Date.now() / 1000);
+    if (!forceRefresh) {
+      const cached = await readJsonFile<{
+        clientEmail?: string;
+        accessToken?: string;
+        expiresAt?: number;
+      }>(FCM_OAUTH_CACHE_FILE, {});
+      if (
+        cached.accessToken &&
+        cached.clientEmail === sa.clientEmail &&
+        Number(cached.expiresAt || 0) > nowInner + 60
+      ) {
+        return cached.accessToken;
+      }
+    }
+
+    try {
+      const header = base64UrlEncode(JSON.stringify({alg: 'RS256', typ: 'JWT'}));
+      const claims = base64UrlEncode(
+        JSON.stringify({
+          iss: sa.clientEmail,
+          scope: 'https://www.googleapis.com/auth/firebase.messaging',
+          aud: sa.tokenUri,
+          iat: nowInner,
+          exp: nowInner + 3600,
+        }),
+      );
+      const signingInput = `${header}.${claims}`;
+      const signer = crypto.createSign('RSA-SHA256');
+      signer.update(signingInput);
+      signer.end();
+      const signature = signer.sign(sa.privateKey);
+      const jwt = `${signingInput}.${base64UrlEncode(signature)}`;
+
+      const form = new URLSearchParams({
+        grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+        assertion: jwt,
+      });
+
+      const res = await fetch(sa.tokenUri, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+        body: form.toString(),
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!res.ok) return null;
+      const decoded = (await res.json()) as {
+        access_token?: string;
+        expires_in?: number;
+      };
+      if (!decoded.access_token) return null;
+      const expiresIn = Math.max(120, Number(decoded.expires_in || 3600));
+      await writeJsonFile(FCM_OAUTH_CACHE_FILE, {
+        clientEmail: sa.clientEmail,
+        accessToken: decoded.access_token,
+        expiresAt: nowInner + expiresIn,
+      });
+      return decoded.access_token;
+    } catch {
+      return null;
+    }
+  });
+}
+
+async function attachDeviceToSession(
+  sessionId: string,
+  deviceId: string,
+): Promise<void> {
+  if (!isValidSessionId(sessionId) || !isValidDeviceId(deviceId)) return;
+  await withLock(`sdev_${sessionId}`, async () => {
+    const filePath = sessionDevicesFilePath(sessionId);
+    const data = await readJsonFile<{deviceIds?: unknown[]}>(filePath, {});
+    const ids = Array.isArray(data.deviceIds) ? data.deviceIds : [];
+    const cleaned = ids.filter(
+      (id): id is string =>
+        typeof id === 'string' && isValidDeviceId(id) && id !== deviceId,
+    );
+    cleaned.push(deviceId);
+    await writeJsonFile(filePath, {
+      sessionId,
+      deviceIds: cleaned.slice(-20),
+      updatedAt: Date.now(),
+    });
+  });
+}
+
+async function detachDeviceFromSession(
+  sessionId: string,
+  deviceId: string,
+): Promise<void> {
+  if (!isValidSessionId(sessionId) || !isValidDeviceId(deviceId)) return;
+  await withLock(`sdev_${sessionId}`, async () => {
+    const filePath = sessionDevicesFilePath(sessionId);
+    const data = await readJsonFile<{deviceIds?: unknown[]} | null>(filePath, null);
+    if (!data) return;
+    const ids = Array.isArray(data.deviceIds) ? data.deviceIds : [];
+    const next = ids.filter(
+      (id): id is string => typeof id === 'string' && id !== deviceId,
+    );
+    if (next.length === 0) {
+      await fs.unlink(filePath).catch(() => {});
+    } else {
+      await writeJsonFile(filePath, {
+        sessionId,
+        deviceIds: next,
+        updatedAt: Date.now(),
+      });
+    }
+  });
+}
+
+async function removeStaleDeviceToken(
+  deviceId: string,
+  expectedToken = '',
+): Promise<void> {
+  if (!isValidDeviceId(deviceId)) return;
+  await withLock(`dev_${deviceId}`, async () => {
+    const filePath = deviceFilePath(deviceId);
+    const rec = await readJsonFile<StoredDeviceRecord | null>(filePath, null);
+    if (!rec) return;
+    const currentToken = rec.fcmToken || '';
+    if (expectedToken && currentToken && currentToken !== expectedToken) {
+      return;
+    }
+    const linkedSession = rec.sessionId || '';
+    if (currentToken) {
+      const idxPath = fcmTokenIndexPath(currentToken);
+      const idx = await readJsonFile<{deviceId?: string} | null>(idxPath, null);
+      if (idx?.deviceId === deviceId) {
+        await fs.unlink(idxPath).catch(() => {});
+      }
+    }
+    await fs.unlink(filePath).catch(() => {});
+    if (linkedSession) {
+      await detachDeviceFromSession(linkedSession, deviceId);
+    }
+  });
+}
+
+async function checkDeviceRegisterRateLimit(
+  req: Request,
+  deviceId: string,
+): Promise<boolean> {
+  const rawIp =
+    (typeof req.headers['x-forwarded-for'] === 'string'
+      ? req.headers['x-forwarded-for'].split(',')[0]
+      : req.ip) || 'unknown';
+  const ipKey = `ip_${crypto.createHash('sha256').update(rawIp.trim()).digest('hex')}`;
+  const devKey = `dev_${deviceId}`;
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  return withLock('fcm_rate', async () => {
+    const all = await readJsonFile<Record<string, number[]>>(FCM_RATE_LIMIT_FILE, {});
+    const cleaned: Record<string, number[]> = {};
+    for (const [k, list] of Object.entries(all)) {
+      if (!Array.isArray(list)) continue;
+      const recent = list.filter((ts) => typeof ts === 'number' && nowSec - ts < 60);
+      if (recent.length > 0) cleaned[k] = recent;
+    }
+    const ipHits = cleaned[ipKey] ?? [];
+    const devHits = cleaned[devKey] ?? [];
+    if (ipHits.length >= 30 || devHits.length >= 15) {
+      await writeJsonFile(FCM_RATE_LIMIT_FILE, cleaned);
+      return false;
+    }
+    cleaned[ipKey] = [...ipHits, nowSec];
+    cleaned[devKey] = [...devHits, nowSec];
+    await writeJsonFile(FCM_RATE_LIMIT_FILE, cleaned);
+    return true;
+  });
+}
+
+async function collectActiveDevicesForSession(
+  sessionId: string,
+): Promise<Array<{deviceId: string; fcmToken: string; deliveryMode: 'hybrid' | 'data_only'; updatedAt: number}>> {
+  const sdev = await readJsonFile<{deviceIds?: unknown[]} | null>(
+    sessionDevicesFilePath(sessionId),
+    null,
+  );
+  if (!sdev || !Array.isArray(sdev.deviceIds) || sdev.deviceIds.length === 0) {
+    return [];
+  }
+
+  const byToken = new Map<
+    string,
+    {deviceId: string; fcmToken: string; deliveryMode: 'hybrid' | 'data_only'; updatedAt: number}
+  >();
+
+  for (const rawId of sdev.deviceIds) {
+    if (typeof rawId !== 'string' || !isValidDeviceId(rawId)) continue;
+    const rec = await readJsonFile<StoredDeviceRecord | null>(
+      deviceFilePath(rawId),
+      null,
+    );
+    if (!rec || rec.sessionId !== sessionId) {
+      await detachDeviceFromSession(sessionId, rawId);
+      continue;
+    }
+    if (!isValidFcmToken(rec.fcmToken || '')) continue;
+    const prev = byToken.get(rec.fcmToken);
+    if (!prev || rec.updatedAt >= prev.updatedAt) {
+      byToken.set(rec.fcmToken, {
+        deviceId: rawId,
+        fcmToken: rec.fcmToken,
+        deliveryMode: rec.deliveryMode === 'data_only' ? 'data_only' : 'hybrid',
+        updatedAt: rec.updatedAt || 0,
+      });
+    }
+  }
+  return Array.from(byToken.values());
+}
+
+function isFcmPermanentTokenError(
+  httpCode: number,
+  errorPayload: Record<string, unknown>,
+): boolean {
+  const err = (errorPayload.error ?? {}) as Record<string, unknown>;
+  const status = String(err.status ?? '').toUpperCase();
+  const message = String(err.message ?? '').toLowerCase();
+  const details = Array.isArray(err.details) ? err.details : [];
+  const codes = details
+    .map((d) =>
+      d && typeof d === 'object'
+        ? String((d as Record<string, unknown>).errorCode ?? '').toUpperCase()
+        : '',
+    )
+    .filter(Boolean);
+
+  if (codes.includes('UNREGISTERED') || status === 'NOT_FOUND' || httpCode === 404) {
+    return true;
+  }
+  if (codes.includes('SENDER_ID_MISMATCH')) {
+    return true;
+  }
+  if (
+    (codes.includes('INVALID_ARGUMENT') || status === 'INVALID_ARGUMENT') &&
+    (message.includes('registration token') || message.includes('not a valid fcm'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+async function sendSingleFcmV1Message(
+  projectId: string,
+  accessToken: string,
+  payload: Record<string, unknown>,
+): Promise<{ok: boolean; httpCode: number; body: Record<string, unknown>}> {
+  try {
+    const res = await fetch(
+      `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/messages:send`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json; charset=utf-8',
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(5000),
+      },
+    );
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    return {ok: res.ok, httpCode: res.status, body};
+  } catch {
+    return {ok: false, httpCode: 0, body: {}};
+  }
+}
+
+async function dispatchAdminReplyPushNotifications(
+  sessionId: string,
+  convSummary: ConversationSummary,
+  msg: StoredMessage,
+  previewText: string,
+): Promise<void> {
+  try {
+    const targets = await collectActiveDevicesForSession(sessionId);
+    if (targets.length === 0) return;
+
+    const {credentials: sa} = await loadFirebaseServiceAccount();
+    if (!sa) return;
+
+    const targetsToSend = await withLock(`fcmsent_${sessionId}`, async () => {
+      const sentPath = fcmSentFilePath(sessionId);
+      const log = await readJsonFile<
+        Record<string, {deviceIds?: string[]; sentAt?: number}>
+      >(sentPath, {});
+      const existing = log[msg.id] ?? {deviceIds: [], sentAt: Date.now()};
+      const alreadySent = Array.isArray(existing.deviceIds) ? existing.deviceIds : [];
+
+      const pending: typeof targets = [];
+      const nextIds = [...alreadySent];
+      for (const t of targets) {
+        if (alreadySent.includes(t.deviceId)) continue;
+        pending.push(t);
+        nextIds.push(t.deviceId);
+      }
+
+      if (pending.length > 0) {
+        log[msg.id] = {
+          deviceIds: Array.from(new Set(nextIds)),
+          sentAt: Date.now(),
+        };
+        const keys = Object.keys(log);
+        if (keys.length > 200) {
+          for (const k of keys.slice(0, keys.length - 200)) {
+            delete log[k];
+          }
+        }
+        await writeJsonFile(sentPath, log);
+      }
+      return pending;
+    });
+
+    if (targetsToSend.length === 0) return;
+
+    let accessToken = await getFcmAccessToken(sa, false);
+    if (!accessToken) return;
+
+    const branding = await readJsonFile<{displayName?: string; appName?: string}>(
+      path.join(STORE_DIR, 'branding.json'),
+      {},
+    );
+    const senderName =
+      (branding.displayName || '').trim() ||
+      (branding.appName || '').trim() ||
+      'Pingza';
+    const bodyPreview = previewText.trim()
+      ? previewText.trim().slice(0, 240)
+      : 'New message received';
+
+    const dataMap: Record<string, string> = {
+      type: 'admin_reply',
+      messageId: msg.id,
+      sessionId,
+      customerLabel:
+        convSummary.customerLabel || `Customer ${sessionId.slice(-4).toUpperCase()}`,
+      sender: 'remote',
+      senderName: senderName.slice(0, 64),
+      messageKind: msg.audio ? 'audio' : 'text',
+      preview: bodyPreview,
+      audioUrl: msg.audio?.url || '',
+      timestamp: String(msg.timestamp || Date.now()),
+      clickAction: 'OPEN_CHAT',
+    };
+
+    let retriedOauth = false;
+    for (const target of targetsToSend) {
+      const messagePayload: Record<string, unknown> = {
+        token: target.fcmToken,
+        data: dataMap,
+        android: {
+          priority: 'HIGH',
+          ttl: '2419200s',
+          ...(target.deliveryMode !== 'data_only'
+            ? {
+                notification: {
+                  channel_id: 'pingza_messages',
+                  tag: `reply_${msg.id}`,
+                  sound: 'default',
+                  default_vibrate_timings: true,
+                  notification_priority: 'PRIORITY_HIGH',
+                  click_action: 'OPEN_CHAT',
+                },
+              }
+            : {}),
+        },
+        ...(target.deliveryMode !== 'data_only'
+          ? {
+              notification: {
+                title: senderName.slice(0, 64),
+                body: bodyPreview,
+              },
+            }
+          : {}),
+      };
+
+      let res = await sendSingleFcmV1Message(sa.projectId, accessToken, {
+        message: messagePayload,
+      });
+
+      if (!res.ok && res.httpCode === 401 && !retriedOauth) {
+        retriedOauth = true;
+        const refreshed = await getFcmAccessToken(sa, true);
+        if (refreshed) {
+          accessToken = refreshed;
+          res = await sendSingleFcmV1Message(sa.projectId, accessToken, {
+            message: messagePayload,
+          });
+        }
+      }
+
+      if (res.ok) {
+        await withLock(`dev_${target.deviceId}`, async () => {
+          const rec = await readJsonFile<StoredDeviceRecord | null>(
+            deviceFilePath(target.deviceId),
+            null,
+          );
+          if (rec && rec.fcmToken === target.fcmToken) {
+            rec.lastSuccessAt = Date.now();
+            delete rec.lastError;
+            delete rec.lastErrorAt;
+            await writeJsonFile(deviceFilePath(target.deviceId), rec);
+          }
+        });
+      } else if (isFcmPermanentTokenError(res.httpCode, res.body)) {
+        await removeStaleDeviceToken(target.deviceId, target.fcmToken);
+      } else {
+        const errObj = (res.body.error ?? {}) as {message?: string};
+        const errMsg = String(errObj.message || `HTTP ${res.httpCode}`).slice(0, 200);
+        await withLock(`dev_${target.deviceId}`, async () => {
+          const rec = await readJsonFile<StoredDeviceRecord | null>(
+            deviceFilePath(target.deviceId),
+            null,
+          );
+          if (rec && rec.fcmToken === target.fcmToken) {
+            rec.lastError = errMsg;
+            rec.lastErrorAt = Date.now();
+            await writeJsonFile(deviceFilePath(target.deviceId), rec);
+          }
+        });
+      }
+    }
+  } catch {
+    // Notification errors must never interrupt Admin reply flow
+  }
 }
 
 async function startServer(): Promise<void> {
@@ -1343,6 +1942,8 @@ async function startServer(): Promise<void> {
       }
       await fs.unlink(convPath(sessionId)).catch(() => {});
     });
+    // Clean stale message-level dispatch log without sending any notification
+    await fs.unlink(fcmSentFilePath(sessionId)).catch(() => {});
     res.json({ok: true});
   });
 
@@ -1359,6 +1960,10 @@ async function startServer(): Promise<void> {
       body.audio && typeof body.audio === 'object'
         ? (body.audio as Record<string, unknown>)
         : null;
+    const rawClientReplyId =
+      typeof body.clientReplyId === 'string' ? body.clientReplyId.trim() : '';
+    const clientReplyId =
+      rawClientReplyId && isValidId(rawClientReplyId) ? rawClientReplyId : '';
 
     if (!text && !audioInput) {
       res.status(400).json({error: 'Reply text or audio is required.'});
@@ -1366,7 +1971,9 @@ async function startServer(): Promise<void> {
     }
 
     const now = Date.now();
-    const msgId = `${audioInput ? 'admaud' : 'adm'}_${crypto.randomBytes(8).toString('hex')}`;
+    const msgId =
+      clientReplyId ||
+      `${audioInput ? 'admaud' : 'adm'}_${crypto.randomBytes(8).toString('hex')}`;
     const msg: StoredMessage = {
       id: msgId,
       text: audioInput ? '' : text,
@@ -1395,10 +2002,14 @@ async function startServer(): Promise<void> {
       preview = `Voice message (${dur}s)`;
     }
 
-    const conversation = await withLock(`conv_${sessionId}`, async () => {
+    const saveResult = await withLock(`conv_${sessionId}`, async () => {
       const conv =
         (await readJsonFile<StoredConversation | null>(convPath(sessionId), null)) ??
         createInitialConversation(sessionId);
+      const existing = conv.messages.find((m) => m.id === msg.id);
+      if (existing) {
+        return {conversation: conv.summary, message: existing, isNew: false};
+      }
       conv.messages.push(msg);
       conv.summary.lastMessageText = preview;
       conv.summary.lastSender = 'remote';
@@ -1406,10 +2017,24 @@ async function startServer(): Promise<void> {
       conv.summary.unreadByAdmin = 0;
       conv.summary.updatedAt = now;
       await writeJsonFile(convPath(sessionId), conv);
-      return conv.summary;
+      return {conversation: conv.summary, message: msg, isNew: true};
     });
 
-    res.json({ok: true, conversation, message: msg});
+    // Dispatch FCM push only AFTER reply is safely saved; failure never fails reply
+    if (saveResult.isNew) {
+      await dispatchAdminReplyPushNotifications(
+        sessionId,
+        saveResult.conversation,
+        saveResult.message,
+        preview,
+      );
+    }
+
+    res.json({
+      ok: true,
+      conversation: saveResult.conversation,
+      message: saveResult.message,
+    });
   });
 
   app.post('/api/admin/conversations/:sessionId/read', async (req, res) => {
@@ -1842,6 +2467,137 @@ async function startServer(): Promise<void> {
       });
     });
     res.json({ok: true});
+  });
+
+  // 13. Android Guest Device & FCM Token Registration + Admin FCM Status
+  app.post('/api/devices/register', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const deviceId = typeof body.deviceId === 'string' ? body.deviceId.trim() : '';
+    const fcmToken = typeof body.fcmToken === 'string' ? body.fcmToken.trim() : '';
+    const requestedSessionId =
+      typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+    const appVersion = sanitizeStr(body.appVersion, 32);
+    const deliveryMode =
+      body.deliveryMode === 'data_only' ? 'data_only' : 'hybrid';
+
+    if (!isValidDeviceId(deviceId)) {
+      res.status(400).json({error: 'Invalid deviceId.'});
+      return;
+    }
+    if (!isValidFcmToken(fcmToken)) {
+      res.status(400).json({error: 'Invalid fcmToken.'});
+      return;
+    }
+    if (requestedSessionId && !isValidSessionId(requestedSessionId)) {
+      res.status(400).json({error: 'Invalid sessionId.'});
+      return;
+    }
+    if (!(await checkDeviceRegisterRateLimit(req, deviceId))) {
+      res
+        .status(429)
+        .json({error: 'Too many device registration attempts. Please try again shortly.'});
+      return;
+    }
+
+    const existingIdx = await readJsonFile<{deviceId?: string} | null>(
+      fcmTokenIndexPath(fcmToken),
+      null,
+    );
+    if (
+      existingIdx?.deviceId &&
+      existingIdx.deviceId !== deviceId &&
+      isValidDeviceId(existingIdx.deviceId)
+    ) {
+      await removeStaleDeviceToken(existingIdx.deviceId, fcmToken);
+    }
+
+    const saved = await withLock(`dev_${deviceId}`, async () => {
+      const filePath = deviceFilePath(deviceId);
+      const prev = await readJsonFile<StoredDeviceRecord | null>(filePath, null);
+      const now = Date.now();
+      const prevSessionId = prev?.sessionId?.trim() ?? '';
+      const prevToken = prev?.fcmToken?.trim() ?? '';
+
+      let effectiveSessionId: string;
+      if (requestedSessionId) {
+        effectiveSessionId = requestedSessionId;
+      } else if (prevSessionId && isValidSessionId(prevSessionId)) {
+        effectiveSessionId = prevSessionId;
+      } else {
+        effectiveSessionId = `cust_${crypto.randomBytes(16).toString('hex')}`;
+      }
+
+      if (prevToken && prevToken !== fcmToken) {
+        const oldIdxPath = fcmTokenIndexPath(prevToken);
+        const oldIdx = await readJsonFile<{deviceId?: string} | null>(oldIdxPath, null);
+        if (oldIdx?.deviceId === deviceId) {
+          await fs.unlink(oldIdxPath).catch(() => {});
+        }
+      }
+
+      if (prevSessionId && prevSessionId !== effectiveSessionId) {
+        await detachDeviceFromSession(prevSessionId, deviceId);
+      }
+
+      const record: StoredDeviceRecord = {
+        deviceId,
+        fcmToken,
+        sessionId: effectiveSessionId,
+        platform: 'android',
+        deliveryMode,
+        appVersion,
+        createdAt: prev?.createdAt || now,
+        updatedAt: now,
+        ...(prev?.lastSuccessAt ? {lastSuccessAt: prev.lastSuccessAt} : {}),
+      };
+
+      await writeJsonFile(filePath, record);
+      await writeJsonFile(fcmTokenIndexPath(fcmToken), {
+        deviceId,
+        sessionId: effectiveSessionId,
+        updatedAt: now,
+      });
+      await attachDeviceToSession(effectiveSessionId, deviceId);
+      return record;
+    });
+
+    res.json({
+      ok: true,
+      deviceId: saved.deviceId,
+      sessionId: saved.sessionId,
+      platform: saved.platform,
+      deliveryMode: saved.deliveryMode,
+      updatedAt: saved.updatedAt,
+    });
+  });
+
+  app.post('/api/devices/unregister', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const deviceId = typeof body.deviceId === 'string' ? body.deviceId.trim() : '';
+    const fcmToken = typeof body.fcmToken === 'string' ? body.fcmToken.trim() : '';
+    if (!isValidDeviceId(deviceId)) {
+      res.status(400).json({error: 'Invalid deviceId.'});
+      return;
+    }
+    await removeStaleDeviceToken(deviceId, fcmToken);
+    res.json({ok: true});
+  });
+
+  app.get('/api/admin/fcm/status', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const {credentials, source} = await loadFirebaseServiceAccount();
+    const projectId = credentials?.projectId || (await getAppletProjectId());
+    const [deviceEntries, sessionDeviceEntries] = await Promise.all([
+      fs.readdir(DEVICES_DIR).catch(() => []),
+      fs.readdir(SESSION_DEVICES_DIR).catch(() => []),
+    ]);
+    res.json({
+      configured: Boolean(credentials),
+      source,
+      projectId,
+      registeredDevicesCount: deviceEntries.filter((f) => f.endsWith('.json')).length,
+      linkedConversationsCount: sessionDeviceEntries.filter((f) => f.endsWith('.json')).length,
+    });
   });
 
   app.use('/api', (req, res) => {
