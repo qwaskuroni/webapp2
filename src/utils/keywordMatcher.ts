@@ -11,24 +11,35 @@ export function normalizeKeywordText(input: string): string {
     typeof input.normalize === 'function' ? input.normalize('NFKC') : input;
   return base
     .toLowerCase()
-    .replace(/[\u200B\uFEFF]/g, '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
     .replace(
-      /[\s.,।॥;:!?'"“”‘’`~@#$%^&*()[\]{}<>+=\\/|_–—-]+/g,
+      /[\s.,।॥৷،,，;:\uFF1F\uFF01!?'"“”‘’`~@#$%^&*()[\]{}<>+=\\/|_–—-]+/g,
       ' ',
     )
     .replace(/\s+/g, ' ')
     .trim();
 }
 
+function stripTrailingBengaliO(text: string): string {
+  return text
+    .split(' ')
+    .map((word) =>
+      BENGALI_CHAR_RE.test(word) && word.length >= 4 && word.endsWith('\u09CB')
+        ? word.slice(0, -1)
+        : word,
+    )
+    .join(' ');
+}
+
 export function parseKeywordsInput(raw: string): string[] {
-  const parts = raw.split(/[,\n\r;|]+/);
+  const parts = raw.split(/[,\n\r;|،，]+/);
   const seen = new Set<string>();
   const result: string[] = [];
 
   for (const part of parts) {
     const trimmed = part
       .trim()
-      .replace(/^[.,।॥!?;:'"“”‘’`]+|[.,।॥!?;:'"“”‘’`]+$/g, '')
+      .replace(/^[.,।॥৷!?;:'"“”‘’`]+|[.,।॥৷!?;:'"“”‘’`]+$/g, '')
       .trim()
       .slice(0, 120);
     if (!trimmed) continue;
@@ -71,6 +82,8 @@ export function matchKeywordReplyRule(
     return null;
   }
   const paddedMsg = ` ${normalizedMsg} `;
+  const msgNoSpaces = normalizedMsg.replace(/\s+/g, '');
+  const msgStemO = ` ${stripTrailingBengaliO(normalizedMsg)} `;
 
   let bestMatch: (KeywordMatchResult & {score: number; order: number}) | null =
     null;
@@ -85,16 +98,31 @@ export function matchKeywordReplyRule(
       const normKw = normalizeKeywordText(rawKw);
       if (!normKw) continue;
 
+      const isBengali = BENGALI_CHAR_RE.test(normKw);
+      const kwNoSpaces = normKw.replace(/\s+/g, '');
+      const kwStemO = stripTrailingBengaliO(normKw);
+
       let matchScore = 0;
       if (paddedMsg.includes(` ${normKw} `)) {
-        // Exact token/phrase boundary match gets highest priority
-        matchScore = normKw.length * 10 + 5;
+        // Exact word/phrase boundary match gets highest priority
+        matchScore = normKw.length * 10 + 20;
+      } else if (isBengali && kwStemO && msgStemO.includes(` ${kwStemO} `)) {
+        // Matches e.g. "কাজ করবো" <-> "কাজ করব"
+        matchScore = normKw.length * 10 + 15;
       } else if (
-        BENGALI_CHAR_RE.test(normKw) &&
-        normKw.length >= 5 &&
-        paddedMsg.includes(` ${normKw}`)
+        ((isBengali && normKw.length >= 2) || (!isBengali && normKw.length >= 3)) &&
+        (paddedMsg.includes(` ${normKw}`) ||
+          (isBengali && kwStemO.length >= 2 && msgStemO.includes(` ${kwStemO}`)))
       ) {
-        // Left-bounded Bengali inflection fallback (e.g. "কাজ করব" matching "কাজ করবো")
+        // Left-bounded inflection fallback (e.g. "কাজ" -> "কাজটা/কাজের", "work" -> "working")
+        matchScore = normKw.length * 10 + 10;
+      } else if (
+        (normKw.includes(' ') ||
+          (isBengali && kwNoSpaces.length >= 3) ||
+          (!isBengali && kwNoSpaces.length >= 4)) &&
+        msgNoSpaces.includes(kwNoSpaces)
+      ) {
+        // Handles missing spaces between words or joined prefix particles (e.g. "কাজকরব", "ভাইকাজ করব")
         matchScore = normKw.length * 10;
       }
 

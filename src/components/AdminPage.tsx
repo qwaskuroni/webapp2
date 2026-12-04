@@ -379,7 +379,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const [apkSuccessMsg, setApkSuccessMsg] = useState<string | null>(null);
   const apkFileInputRef = useRef<HTMLInputElement | null>(null);
 
+  const threadScrollContainerRef = useRef<HTMLDivElement | null>(null);
   const threadBottomRef = useRef<HTMLDivElement | null>(null);
+  const shouldAutoScrollThreadRef = useRef<boolean>(true);
 
   const isAdmin = Boolean(authUser && isServerAdminVerified);
 
@@ -702,14 +704,41 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       return;
     }
 
+    shouldAutoScrollThreadRef.current = true;
+    let hasLoadedInitial = false;
+    let prevCount = 0;
+    let prevLastId: string | null = null;
+
     const service = getMessagingService();
     const unsubMessages = service.subscribeConversationMessages(
       selectedSessionId,
       (msgs) => {
         setThreadMessages(msgs);
-        window.requestAnimationFrame(() => {
-          threadBottomRef.current?.scrollIntoView({behavior: 'smooth'});
-        });
+        const lastId = msgs.length > 0 ? msgs[msgs.length - 1].id : null;
+        const hasNewMessage =
+          msgs.length > prevCount || (lastId !== null && lastId !== prevLastId);
+        const shouldScroll =
+          !hasLoadedInitial ||
+          (hasNewMessage && shouldAutoScrollThreadRef.current);
+        const scrollBehavior: ScrollBehavior = hasLoadedInitial
+          ? 'smooth'
+          : 'auto';
+
+        hasLoadedInitial = true;
+        prevCount = msgs.length;
+        prevLastId = lastId;
+
+        if (shouldScroll) {
+          window.requestAnimationFrame(() => {
+            const container = threadScrollContainerRef.current;
+            if (container) {
+              container.scrollTo({
+                top: container.scrollHeight,
+                behavior: scrollBehavior,
+              });
+            }
+          });
+        }
       },
     );
 
@@ -989,6 +1018,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
 
     setAdminReplyError(null);
     setIsSendingReply(true);
+    shouldAutoScrollThreadRef.current = true;
     try {
       await getMessagingService().sendAdminReply(selectedSessionId, trimmed);
       setReplyText('');
@@ -1017,6 +1047,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
 
     setAdminVoiceError(null);
     setIsSendingAudioReply(true);
+    shouldAutoScrollThreadRef.current = true;
     try {
       const rawId =
         typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -1084,6 +1115,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
 
         if (shouldSend && blob.size > 0) {
           setIsSendingAudioReply(true);
+          shouldAutoScrollThreadRef.current = true;
           const rawId =
             typeof crypto !== 'undefined' &&
             typeof crypto.randomUUID === 'function'
@@ -3228,7 +3260,17 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                             </div>
 
                             {/* Thread Message History */}
-                            <div className="flex-1 min-h-[260px] max-h-[380px] overflow-y-auto chat-scroll p-4 space-y-3">
+                            <div
+                              ref={threadScrollContainerRef}
+                              onScroll={(e) => {
+                                const el = e.currentTarget;
+                                const distanceFromBottom =
+                                  el.scrollHeight - el.scrollTop - el.clientHeight;
+                                shouldAutoScrollThreadRef.current =
+                                  distanceFromBottom <= 80;
+                              }}
+                              className="flex-1 min-h-[260px] max-h-[380px] overflow-y-auto chat-scroll p-4 space-y-3"
+                            >
                               {threadMessages.map((msg) => (
                                 <MessageBubble key={msg.id} message={msg} />
                               ))}

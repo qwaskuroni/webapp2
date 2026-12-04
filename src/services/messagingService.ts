@@ -1051,27 +1051,42 @@ class HostingMessagingService implements MessagingService {
         welcomeCallCompleted =
           Boolean(existingConv.welcomeCallUsed) || localCallUsed;
 
-        let welcomeCallEnabled = true;
+        let welcomeCallEnabled = false;
         if (wasFourthSent && !welcomeCallCompleted) {
-          try {
-            const cachedCallRaw = window.localStorage.getItem(
-              WELCOME_CALL_CACHE_KEY,
-            );
-            if (cachedCallRaw) {
-              const parsed = JSON.parse(cachedCallRaw) as {enabled?: boolean};
-              if (typeof parsed.enabled === 'boolean') {
-                welcomeCallEnabled = parsed.enabled;
-              }
-            } else {
-              const remoteCallCfg = await this.fetchJson<{enabled?: boolean}>(
-                '/api/settings/welcome-call',
-              );
-              if (typeof remoteCallCfg.enabled === 'boolean') {
-                welcomeCallEnabled = remoteCallCfg.enabled;
-              }
+          let resolvedCallCfg: {enabled?: boolean; videoId?: string} | null = null;
+          if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+            try {
+              resolvedCallCfg = await this.fetchJson<{
+                enabled?: boolean;
+                videoId?: string;
+              }>('/api/settings/welcome-call');
+            } catch {
+              resolvedCallCfg = null;
             }
-          } catch {
-            welcomeCallEnabled = true;
+          }
+          if (!resolvedCallCfg) {
+            try {
+              const cachedCallRaw = window.localStorage.getItem(
+                WELCOME_CALL_CACHE_KEY,
+              );
+              if (cachedCallRaw) {
+                resolvedCallCfg = JSON.parse(cachedCallRaw) as {
+                  enabled?: boolean;
+                  videoId?: string;
+                };
+              }
+            } catch {
+              resolvedCallCfg = null;
+            }
+          }
+          if (resolvedCallCfg) {
+            const hasVideo =
+              typeof resolvedCallCfg.videoId === 'string' &&
+              resolvedCallCfg.videoId.trim().length > 0;
+            welcomeCallEnabled =
+              Boolean(resolvedCallCfg.enabled) && hasVideo;
+          } else {
+            welcomeCallEnabled = false;
           }
         }
 
@@ -1168,6 +1183,7 @@ class HostingMessagingService implements MessagingService {
           triggerKey,
           reservationId,
           knownWelcomeSentForTrigger,
+          trimmed,
         );
       } else if (shouldCheckKeywordReply) {
         const reservationId = createSafeId('kwres');
@@ -1427,8 +1443,11 @@ class HostingMessagingService implements MessagingService {
             stageToTriggerAfter = stage;
           }
         }
-      } catch {
-        if (
+      } catch (err) {
+        if (!isNetworkUnavailableError(err)) {
+          savePendingReplies(sessionId, []);
+          savePendingStage(sessionId, null);
+        } else if (
           this.sequenceEpoch === epoch &&
           (loadPendingReplies(sessionId).length > 0 ||
             loadPendingStage(sessionId) !== null) &&
@@ -1454,11 +1473,90 @@ class HostingMessagingService implements MessagingService {
     }
   }
 
+  private async dispatchMatchedKeywordEntries(
+    sessionId: string,
+    customerText: string,
+    epoch: number,
+  ): Promise<void> {
+    if (this.sequenceEpoch !== epoch || !customerText.trim()) return;
+
+    let config: KeywordRepliesConfig;
+    const shouldForceRefresh =
+      typeof navigator === 'undefined' || navigator.onLine !== false;
+    try {
+      config = await this.getKeywordRepliesConfig(false, shouldForceRefresh);
+    } catch {
+      try {
+        config = await this.getKeywordRepliesConfig(false, false);
+      } catch {
+        return;
+      }
+    }
+    if (this.sequenceEpoch !== epoch) return;
+
+    const match = matchKeywordReplyRule(customerText, config);
+    if (!match || match.activeMessages.length === 0) {
+      return;
+    }
+
+    const newEntries: PendingReplyItem[] = match.activeMessages.map((item) => {
+      const sanitizedAudio =
+        item.type === 'audio' && item.audio
+          ? {
+              storageId: item.audio.storageId,
+              fileName: item.audio.fileName,
+              mimeType: item.audio.mimeType,
+              durationSec: item.audio.durationSec,
+            }
+          : undefined;
+      return {
+        id: createSafeId('kwpend'),
+        msgId: createSafeId('kwrep'),
+        key: 'keywordReply',
+        item: {
+          id: item.id,
+          type: item.type,
+          text: item.text,
+          audio: sanitizedAudio,
+        },
+      };
+    });
+
+    const mergedPending = [...loadPendingReplies(sessionId), ...newEntries];
+    savePendingReplies(sessionId, mergedPending);
+
+    for (let i = 0; i < newEntries.length; i++) {
+      if (this.sequenceEpoch !== epoch) break;
+      const entry = newEntries[i];
+
+      this.setRemoteTyping(true);
+      const delayMs = entry.item.type === 'audio' ? 5000 : 2000;
+      const shouldContinue = await this.waitWithEpoch(delayMs, epoch);
+      if (!shouldContinue) break;
+
+      await this.sendSingleSequenceItem(
+        sessionId,
+        'keywordReply',
+        entry.item,
+        undefined,
+        entry.msgId,
+        false,
+        false,
+      );
+
+      const remaining = loadPendingReplies(sessionId).filter(
+        (x) => x.id !== entry.id,
+      );
+      savePendingReplies(sessionId, remaining);
+    }
+  }
+
   private async triggerSequence(
     sessionId: string,
     key: SequenceKey,
     existingReservationId?: string,
     knownWelcomeSent?: boolean,
+    keywordFallbackText?: string,
   ): Promise<void> {
     const epoch = this.sequenceEpoch;
     const reservationId = existingReservationId || createSafeId('seqres');
@@ -1529,6 +1627,17 @@ class HostingMessagingService implements MessagingService {
         if (!config.enabled) {
           await this.markStageCompleted(sessionId, effectiveKey);
           savePendingStage(sessionId, null);
+          if (
+            (effectiveKey === 'codePrompt' ||
+              effectiveKey === 'postCodeReply') &&
+            keywordFallbackText?.trim()
+          ) {
+            await this.dispatchMatchedKeywordEntries(
+              sessionId,
+              keywordFallbackText,
+              epoch,
+            );
+          }
           return;
         }
 
@@ -1551,6 +1660,17 @@ class HostingMessagingService implements MessagingService {
         if (itemsToSend.length === 0) {
           await this.markStageCompleted(sessionId, effectiveKey);
           savePendingStage(sessionId, null);
+          if (
+            (effectiveKey === 'codePrompt' ||
+              effectiveKey === 'postCodeReply') &&
+            keywordFallbackText?.trim()
+          ) {
+            await this.dispatchMatchedKeywordEntries(
+              sessionId,
+              keywordFallbackText,
+              epoch,
+            );
+          }
           return;
         }
 
@@ -1617,8 +1737,11 @@ class HostingMessagingService implements MessagingService {
           );
           savePendingReplies(sessionId, remaining);
         }
-      } catch {
-        if (
+      } catch (err) {
+        if (!isNetworkUnavailableError(err)) {
+          savePendingReplies(sessionId, []);
+          savePendingStage(sessionId, null);
+        } else if (
           this.sequenceEpoch === epoch &&
           (loadPendingReplies(sessionId).length > 0 ||
             loadPendingStage(sessionId) !== null) &&
@@ -1649,81 +1772,20 @@ class HostingMessagingService implements MessagingService {
 
     const task = this.sequenceQueue.then(async () => {
       try {
-        if (this.sequenceEpoch !== epoch) return;
-
-        let config: KeywordRepliesConfig;
-        const shouldForceRefresh =
-          typeof navigator === 'undefined' || navigator.onLine !== false;
-        try {
-          config = await this.getKeywordRepliesConfig(false, shouldForceRefresh);
-        } catch {
-          try {
-            config = await this.getKeywordRepliesConfig(false, false);
-          } catch {
-            return;
-          }
-        }
-        if (this.sequenceEpoch !== epoch) return;
-
-        const match = matchKeywordReplyRule(customerText, config);
-        if (!match || match.activeMessages.length === 0) {
-          return;
-        }
-
-        const newEntries: PendingReplyItem[] = match.activeMessages.map(
-          (item) => {
-            const sanitizedAudio =
-              item.type === 'audio' && item.audio
-                ? {
-                    storageId: item.audio.storageId,
-                    fileName: item.audio.fileName,
-                    mimeType: item.audio.mimeType,
-                    durationSec: item.audio.durationSec,
-                  }
-                : undefined;
-            return {
-              id: createSafeId('kwpend'),
-              msgId: createSafeId('kwrep'),
-              key: 'keywordReply',
-              item: {
-                id: item.id,
-                type: item.type,
-                text: item.text,
-                audio: sanitizedAudio,
-              },
-            };
-          },
+        await this.dispatchMatchedKeywordEntries(
+          sessionId,
+          customerText,
+          epoch,
         );
-
-        const mergedPending = [...loadPendingReplies(sessionId), ...newEntries];
-        savePendingReplies(sessionId, mergedPending);
-
-        for (let i = 0; i < newEntries.length; i++) {
-          if (this.sequenceEpoch !== epoch) break;
-          const entry = newEntries[i];
-
-          this.setRemoteTyping(true);
-          const delayMs = entry.item.type === 'audio' ? 5000 : 2000;
-          const shouldContinue = await this.waitWithEpoch(delayMs, epoch);
-          if (!shouldContinue) break;
-
-          await this.sendSingleSequenceItem(
+      } catch (err) {
+        if (!isNetworkUnavailableError(err)) {
+          savePendingReplies(
             sessionId,
-            'keywordReply',
-            entry.item,
-            undefined,
-            entry.msgId,
-            false,
-            false,
+            loadPendingReplies(sessionId).filter(
+              (x) => x.key !== 'keywordReply',
+            ),
           );
-
-          const remaining = loadPendingReplies(sessionId).filter(
-            (x) => x.id !== entry.id,
-          );
-          savePendingReplies(sessionId, remaining);
-        }
-      } catch {
-        if (
+        } else if (
           this.sequenceEpoch === epoch &&
           loadPendingReplies(sessionId).length > 0 &&
           (typeof navigator === 'undefined' || navigator.onLine)

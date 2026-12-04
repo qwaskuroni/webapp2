@@ -245,6 +245,16 @@ export const KeywordRepliesPanel: React.FC<KeywordRepliesPanelProps> = ({
     });
   };
 
+  const updateDraft = (
+    updater: (prev: KeywordRepliesConfig) => KeywordRepliesConfig,
+  ) => {
+    setDraftConfig((prev) => {
+      const next = updater(prev);
+      draftConfigRef.current = next;
+      return next;
+    });
+  };
+
   const handleAddRule = () => {
     if (loadState !== 'loaded') return;
     const newRuleId = createId('kwrule');
@@ -261,14 +271,15 @@ export const KeywordRepliesPanel: React.FC<KeywordRepliesPanelProps> = ({
         },
       ],
     };
-    setDraftConfig((prev) => ({
+    updateDraft((prev) => ({
       ...prev,
       rules: [newRule, ...(prev.rules ?? [])],
     }));
-    setRawKeywordsMap((prev) => ({
-      ...prev,
-      [newRuleId]: '',
-    }));
+    setRawKeywordsMap((prev) => {
+      const nextMap = {...prev, [newRuleId]: ''};
+      rawKeywordsMapRef.current = nextMap;
+      return nextMap;
+    });
     setHasUnsavedChanges(true);
   };
 
@@ -300,12 +311,12 @@ export const KeywordRepliesPanel: React.FC<KeywordRepliesPanelProps> = ({
     if (target < 0 || target >= list.length) return;
     const [moved] = list.splice(index, 1);
     list.splice(target, 0, moved);
-    setDraftConfig((prev) => ({...prev, rules: list}));
+    updateDraft((prev) => ({...prev, rules: list}));
     setHasUnsavedChanges(true);
   };
 
   const handleToggleRuleEnabled = (ruleId: string) => {
-    setDraftConfig((prev) => ({
+    updateDraft((prev) => ({
       ...prev,
       rules: prev.rules.map((r) =>
         r.id === ruleId ? {...r, enabled: !r.enabled} : r,
@@ -315,7 +326,7 @@ export const KeywordRepliesPanel: React.FC<KeywordRepliesPanelProps> = ({
   };
 
   const handleRuleTitleChange = (ruleId: string, title: string) => {
-    setDraftConfig((prev) => ({
+    updateDraft((prev) => ({
       ...prev,
       rules: prev.rules.map((r) => (r.id === ruleId ? {...r, title} : r)),
     }));
@@ -324,11 +335,12 @@ export const KeywordRepliesPanel: React.FC<KeywordRepliesPanelProps> = ({
 
   const handleRuleKeywordsChange = (ruleId: string, rawInput: string) => {
     const parsed = parseKeywordsInput(rawInput);
-    setRawKeywordsMap((prev) => ({
-      ...prev,
-      [ruleId]: rawInput,
-    }));
-    setDraftConfig((prev) => ({
+    setRawKeywordsMap((prev) => {
+      const nextMap = {...prev, [ruleId]: rawInput};
+      rawKeywordsMapRef.current = nextMap;
+      return nextMap;
+    });
+    updateDraft((prev) => ({
       ...prev,
       rules: prev.rules.map((r) =>
         r.id === ruleId ? {...r, keywords: parsed} : r,
@@ -343,7 +355,7 @@ export const KeywordRepliesPanel: React.FC<KeywordRepliesPanelProps> = ({
       type: 'text',
       text: '',
     };
-    setDraftConfig((prev) => ({
+    updateDraft((prev) => ({
       ...prev,
       rules: prev.rules.map((r) =>
         r.id === ruleId ? {...r, messages: [...r.messages, nextItem]} : r,
@@ -357,7 +369,7 @@ export const KeywordRepliesPanel: React.FC<KeywordRepliesPanelProps> = ({
     msgId: string,
     text: string,
   ) => {
-    setDraftConfig((prev) => ({
+    updateDraft((prev) => ({
       ...prev,
       rules: prev.rules.map((r) =>
         r.id === ruleId
@@ -380,7 +392,7 @@ export const KeywordRepliesPanel: React.FC<KeywordRepliesPanelProps> = ({
     if (item.type === 'audio' && item.audio?.storageId) {
       void deleteAudioBlob(item.audio.storageId);
     }
-    setDraftConfig((prev) => ({
+    updateDraft((prev) => ({
       ...prev,
       rules: prev.rules.map((r) =>
         r.id === ruleId
@@ -396,7 +408,7 @@ export const KeywordRepliesPanel: React.FC<KeywordRepliesPanelProps> = ({
     index: number,
     direction: -1 | 1,
   ) => {
-    setDraftConfig((prev) => ({
+    updateDraft((prev) => ({
       ...prev,
       rules: prev.rules.map((r) => {
         if (r.id !== ruleId) return r;
@@ -709,7 +721,7 @@ export const KeywordRepliesPanel: React.FC<KeywordRepliesPanelProps> = ({
             </div>
 
             {testInput.trim() && (
-              <div className="text-xs px-1">
+              <div className="text-xs px-1 space-y-1">
                 {testMatch ? (
                   <p className="text-emerald-300">
                     Matches{' '}
@@ -723,11 +735,13 @@ export const KeywordRepliesPanel: React.FC<KeywordRepliesPanelProps> = ({
                     reply{' '}
                     {testMatch.activeMessages.length === 1 ? 'item' : 'items'}
                     {!draftConfig.enabled && ' (currently paused globally)'}
+                    {hasUnsavedChanges &&
+                      ' · Unsaved (tap Save Keyword Rules before testing in chat)'}
                   </p>
                 ) : (
                   <p className="text-[#9CA3AF]">
-                    No keyword matched — system will not send any automatic
-                    reply.
+                    No keyword matched — ensure keywords, a non-empty reply
+                    message, and &ldquo;Active&rdquo; status are set.
                   </p>
                 )}
               </div>
@@ -1037,6 +1051,32 @@ export const KeywordRepliesPanel: React.FC<KeywordRepliesPanelProps> = ({
               </section>
             );
           })}
+
+          {draftConfig.rules.length > 0 && (
+            <div className="flex justify-end pt-1">
+              <button
+                type="button"
+                onClick={() => void persistConfig(draftConfig)}
+                disabled={isSaving || loadState !== 'loaded'}
+                className={`min-h-[44px] px-5 rounded-xl disabled:opacity-40 text-xs sm:text-sm font-semibold text-white flex items-center justify-center gap-2 transition-colors whitespace-nowrap ${
+                  hasUnsavedChanges
+                    ? 'bg-[#0099FF] hover:bg-[#19A5FF]'
+                    : 'bg-emerald-600 hover:bg-emerald-500'
+                }`}
+              >
+                <Check className="w-4 h-4" />
+                <span>
+                  {isSaving
+                    ? 'Saving...'
+                    : justSaved
+                      ? 'Saved on Hosting'
+                      : hasUnsavedChanges
+                        ? 'Save Keyword Rules'
+                        : 'Save Rules'}
+                </span>
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>
