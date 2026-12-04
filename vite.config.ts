@@ -20,45 +20,13 @@ export default defineConfig(() => {
           'pwa-maskable-512x512.png',
           'offline.html',
         ],
-        manifest: {
-          id: '/',
-          name: 'Messages',
-          short_name: 'Messages',
-          description: 'A modern, mobile-first single-page messaging interface.',
-          theme_color: '#0B0D11',
-          background_color: '#0B0D11',
-          display: 'standalone',
-          display_override: ['standalone', 'minimal-ui'],
-          orientation: 'portrait-primary',
-          prefer_related_applications: false,
-          start_url: '/',
-          scope: '/',
-          icons: [
-            {
-              src: '/pwa-192x192.png',
-              sizes: '192x192',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: '/pwa-512x512.png',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'any',
-            },
-            {
-              src: '/pwa-maskable-512x512.png',
-              sizes: '512x512',
-              type: 'image/png',
-              purpose: 'maskable',
-            },
-          ],
-        },
+        manifest: false,
         workbox: {
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          globIgnores: ['**/manifest.webmanifest'],
           navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/api\//, /^\/__\//],
+          navigateFallbackDenylist: [/^\/api\//, /^\/__\//, /^\/manifest\.webmanifest/],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,

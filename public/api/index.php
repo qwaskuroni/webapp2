@@ -1298,7 +1298,92 @@ if ($method === 'GET' && ($route === '/storage-status' || $route === '/health'))
     ]);
 }
 
-// 2. Branding
+// 2. Branding & Dynamic PWA Manifest / App Icon
+if ($method === 'GET' && ($route === '/manifest.webmanifest' || $route === '/branding/manifest.webmanifest')) {
+    $branding = readJsonFile(DATA_DIR . '/branding.json', defaultBranding());
+    $appName = trim((string) ($branding['appName'] ?? ''));
+    $displayName = trim((string) ($branding['displayName'] ?? ''));
+    $effectiveName = $appName !== '' ? $appName : ($displayName !== '' ? $displayName : 'Messages');
+    $shortName = mb_substr($effectiveName, 0, 12);
+    $appIconDataUrl = trim((string) ($branding['appIconDataUrl'] ?? ''));
+    $updatedAt = (int) ($branding['updatedAt'] ?? 1);
+    $hasCustomPng = strpos($appIconDataUrl, 'data:image/png;base64,') === 0;
+
+    $icons = $hasCustomPng
+        ? [
+            [
+                'src' => '/api/branding/icon.png?s=192&v=' . $updatedAt,
+                'sizes' => '192x192',
+                'type' => 'image/png',
+                'purpose' => 'any',
+            ],
+            [
+                'src' => '/api/branding/icon.png?s=512&v=' . $updatedAt,
+                'sizes' => '512x512',
+                'type' => 'image/png',
+                'purpose' => 'any',
+            ],
+            [
+                'src' => '/api/branding/icon.png?s=maskable&v=' . $updatedAt,
+                'sizes' => '512x512',
+                'type' => 'image/png',
+                'purpose' => 'maskable',
+            ],
+        ]
+        : [
+            ['src' => '/pwa-192x192.png', 'sizes' => '192x192', 'type' => 'image/png', 'purpose' => 'any'],
+            ['src' => '/pwa-512x512.png', 'sizes' => '512x512', 'type' => 'image/png', 'purpose' => 'any'],
+            ['src' => '/pwa-maskable-512x512.png', 'sizes' => '512x512', 'type' => 'image/png', 'purpose' => 'maskable'],
+        ];
+
+    http_response_code(200);
+    header('Content-Type: application/manifest+json; charset=utf-8');
+    header('Cache-Control: no-store, no-cache, must-revalidate');
+    echo json_encode([
+        'id' => '/',
+        'name' => $effectiveName,
+        'short_name' => $shortName,
+        'description' => 'A modern, mobile-first single-page messaging interface.',
+        'start_url' => '/',
+        'scope' => '/',
+        'display' => 'standalone',
+        'display_override' => ['standalone', 'minimal-ui'],
+        'orientation' => 'portrait-primary',
+        'background_color' => '#0B0D11',
+        'theme_color' => '#0B0D11',
+        'prefer_related_applications' => false,
+        'icons' => $icons,
+    ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+if ($method === 'GET' && $route === '/branding/icon.png') {
+    $branding = readJsonFile(DATA_DIR . '/branding.json', defaultBranding());
+    $appIconDataUrl = trim((string) ($branding['appIconDataUrl'] ?? ''));
+    $prefix = 'data:image/png;base64,';
+    if (strpos($appIconDataUrl, $prefix) === 0) {
+        $raw = base64_decode(substr($appIconDataUrl, strlen($prefix)), true);
+        if (is_string($raw) && strlen($raw) > 8) {
+            http_response_code(200);
+            header('Content-Type: image/png');
+            header('Cache-Control: public, max-age=3600');
+            header('Content-Length: ' . strlen($raw));
+            echo $raw;
+            exit;
+        }
+    }
+    $fallbackPath = dirname(__DIR__) . '/pwa-512x512.png';
+    if (is_file($fallbackPath)) {
+        http_response_code(200);
+        header('Content-Type: image/png');
+        header('Cache-Control: public, max-age=300');
+        readfile($fallbackPath);
+        exit;
+    }
+    http_response_code(404);
+    exit;
+}
+
 if ($method === 'GET' && $route === '/settings/branding') {
     $branding = readJsonFile(DATA_DIR . '/branding.json', defaultBranding());
     sendJson(200, $branding);

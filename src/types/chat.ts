@@ -151,6 +151,7 @@ export interface WelcomeCallConfig {
   callDurationSec: number;
   ringDurationSec: number;
   videoUrl?: string;
+  updatedAt?: number;
 }
 
 export interface VideoGalleryItem {
@@ -186,6 +187,7 @@ export interface BrandProfile {
   appName: string;
   logoDataUrl: string;
   appIconDataUrl: string;
+  updatedAt?: number;
 }
 
 export interface AndroidApkConfig {

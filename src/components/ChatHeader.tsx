@@ -13,7 +13,10 @@ import {
   X,
 } from 'lucide-react';
 import {AnimatePresence, motion} from 'motion/react';
-import {resolveFirestoreVideoUrl} from '../services/firebaseMedia';
+import {
+  prefetchVideoForInstantPlayback,
+  resolveVideoUrlFast,
+} from '../services/firebaseMedia';
 import {getMessagingService} from '../services/messagingService';
 import type {
   BrandProfile,
@@ -35,6 +38,7 @@ interface ChatHeaderProps {
 type ActiveCallType = 'audio' | 'video' | null;
 type CallPhase =
   | 'ringing'
+  | 'connecting'
   | 'connected'
   | 'repeat-disconnecting'
   | 'denied-disconnecting';
@@ -65,6 +69,8 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   const [swappedView, setSwappedView] = useState<boolean>(false);
   const [hasLocalCamera, setHasLocalCamera] = useState<boolean>(false);
   const [remoteVideoUrl, setRemoteVideoUrl] = useState<string>('');
+  const [isRemoteVideoFrameReady, setIsRemoteVideoFrameReady] =
+    useState<boolean>(false);
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const [isSpeakerOn, setIsSpeakerOn] = useState<boolean>(true);
 
@@ -84,6 +90,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   const connectedAtMsRef = useRef<number | null>(null);
   const followUpSentRef = useRef<boolean>(false);
   const callSessionTokenRef = useRef<number>(0);
+  const prefetchedVideoUrlsRef = useRef<Record<string, string>>({});
 
   const displayName = brandProfile.displayName.trim() || 'Messages';
   const hasLogo = Boolean(brandProfile.logoDataUrl);
@@ -149,8 +156,11 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
     }
     if (remoteVideoRef.current) {
       remoteVideoRef.current.pause();
-      remoteVideoRef.current.currentTime = 0;
+      if (remoteVideoRef.current.currentTime > 0) {
+        remoteVideoRef.current.currentTime = 0;
+      }
     }
+    setIsRemoteVideoFrameReady(false);
     setHasLocalCamera(false);
   }, [stopRingtone]);
 
@@ -216,6 +226,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
       setCallElapsedSec(0);
       setSwappedView(false);
       setRemoteVideoUrl('');
+      setIsRemoteVideoFrameReady(false);
 
       const service = getMessagingService();
       if (finishedCallType && finishedMode !== 'denied') {
@@ -267,12 +278,165 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
     finishAndCloseCall();
   }, [activeCall, finishAndCloseCall]);
 
+  // Background prefetch call videos as soon as config or approved custom call arrives
+  useEffect(() => {
+    const idsToPrefetch: string[] = [];
+    if (welcomeCallConfig.enabled && welcomeCallConfig.videoId) {
+      idsToPrefetch.push(welcomeCallConfig.videoId);
+    }
+    if (hasApprovedCustomCall && conversation?.customCallVideoId) {
+      idsToPrefetch.push(conversation.customCallVideoId);
+    }
+    for (const vid of idsToPrefetch) {
+      void prefetchVideoForInstantPlayback(vid).then((blobUrl) => {
+        if (blobUrl) {
+          prefetchedVideoUrlsRef.current[vid] = blobUrl;
+        }
+      });
+    }
+  }, [
+    welcomeCallConfig.enabled,
+    welcomeCallConfig.videoId,
+    hasApprovedCustomCall,
+    conversation?.customCallVideoId,
+  ]);
+
+  // Trigger eager buffering as soon as remoteVideoUrl is bound during ringing
+  useEffect(() => {
+    if (activeCall !== 'video' || !remoteVideoUrl) return;
+    const el = remoteVideoRef.current;
+    if (!el) return;
+    if (el.readyState === 0) {
+      el.load();
+    }
+  }, [activeCall, remoteVideoUrl]);
+
   // Bind local camera stream whenever video element mounts
   useEffect(() => {
     if (localVideoRef.current && localStreamRef.current) {
       localVideoRef.current.srcObject = localStreamRef.current;
     }
   }, [activeCall, hasLocalCamera]);
+
+  const waitForFirstVideoFrame = useCallback(
+    (token: number, maxWaitMs = 4500): Promise<void> => {
+      return new Promise((resolve) => {
+        const el = remoteVideoRef.current;
+        if (!el || !el.getAttribute('src') || el.readyState >= 2) {
+          resolve();
+          return;
+        }
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          el.removeEventListener('loadeddata', finish);
+          el.removeEventListener('canplay', finish);
+          el.removeEventListener('error', finish);
+          window.clearTimeout(timeoutId);
+          resolve();
+        };
+        const timeoutId = window.setTimeout(() => {
+          finish();
+        }, maxWaitMs);
+
+        el.addEventListener('loadeddata', finish);
+        el.addEventListener('canplay', finish);
+        el.addEventListener('error', finish);
+
+        if (callSessionTokenRef.current !== token) {
+          finish();
+        }
+      });
+    },
+    [],
+  );
+
+  const scheduleConnectedVideoTransition = useCallback(
+    (options: {
+      token: number;
+      ringMs: number;
+      maxCallSec: number;
+      hasVideoSource: boolean;
+      onConnected: () => void;
+      onMaxDuration: () => void;
+    }) => {
+      const {
+        token,
+        ringMs,
+        maxCallSec,
+        hasVideoSource,
+        onConnected,
+        onMaxDuration,
+      } = options;
+
+      phaseTimeoutRef.current = window.setTimeout(() => {
+        if (callSessionTokenRef.current !== token) return;
+
+        void (async () => {
+          stopRingtone();
+          const remoteEl = remoteVideoRef.current;
+
+          if (
+            hasVideoSource &&
+            remoteEl &&
+            remoteEl.getAttribute('src') &&
+            remoteEl.readyState < 2
+          ) {
+            setCallPhase('connecting');
+            callPhaseRef.current = 'connecting';
+            await waitForFirstVideoFrame(token, 4500);
+            if (callSessionTokenRef.current !== token) return;
+          }
+
+          onConnected();
+          connectedAtMsRef.current = Date.now();
+          setCallPhase('connected');
+          callPhaseRef.current = 'connected';
+          setCallElapsedSec(0);
+
+          const activeRemoteEl = remoteVideoRef.current;
+          if (activeRemoteEl && activeRemoteEl.getAttribute('src')) {
+            if (activeRemoteEl.currentTime > 0.15) {
+              activeRemoteEl.currentTime = 0;
+            }
+            activeRemoteEl.muted = !isSpeakerOnRef.current;
+            try {
+              await activeRemoteEl.play();
+              if (callSessionTokenRef.current === token) {
+                setIsRemoteVideoFrameReady(true);
+              }
+            } catch {
+              activeRemoteEl.muted = true;
+              setIsSpeakerOn(false);
+              isSpeakerOnRef.current = false;
+              try {
+                await activeRemoteEl.play();
+                if (callSessionTokenRef.current === token) {
+                  setIsRemoteVideoFrameReady(true);
+                }
+              } catch {
+                // Keep avatar visible if playback cannot start
+              }
+            }
+          }
+
+          if (callSessionTokenRef.current !== token) return;
+          const startTime = Date.now();
+          callTickIntervalRef.current = window.setInterval(() => {
+            if (callSessionTokenRef.current !== token) return;
+            const elapsed = Math.floor((Date.now() - startTime) / 1000);
+            if (elapsed >= maxCallSec) {
+              onMaxDuration();
+              return;
+            }
+            setCallElapsedSec(elapsed);
+          }, 250);
+        })();
+      }, ringMs);
+    },
+    [stopRingtone, waitForFirstVideoFrame],
+  );
 
   const startVideoCall = useCallback(async () => {
     if (activeCall) return;
@@ -286,91 +450,69 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
     isSpeakerOnRef.current = true;
     setSwappedView(false);
     setCallElapsedSec(0);
+    setIsRemoteVideoFrameReady(false);
 
     const service = getMessagingService();
     const customCall = await service.getActiveCustomCall();
     if (callSessionTokenRef.current !== token) return;
 
+    const startLocalCameraPreview = () => {
+      if (!navigator.mediaDevices?.getUserMedia) return;
+      void navigator.mediaDevices
+        .getUserMedia({video: {facingMode: 'user'}, audio: false})
+        .then((stream) => {
+          if (callSessionTokenRef.current !== token) {
+            stream.getTracks().forEach((t) => t.stop());
+            return;
+          }
+          localStreamRef.current = stream;
+          if (localVideoRef.current) {
+            localVideoRef.current.srcObject = stream;
+          }
+          setHasLocalCamera(true);
+        })
+        .catch(() => {
+          setHasLocalCamera(false);
+        });
+    };
+
     if (customCall) {
       activeCallModeRef.current = 'custom';
       activeCallTypeRef.current = 'video';
       connectedAtMsRef.current = null;
-      setRemoteVideoUrl(customCall.videoUrl || '');
+      const immediateUrl =
+        customCall.videoUrl ||
+        prefetchedVideoUrlsRef.current[customCall.videoId] ||
+        '';
+      setRemoteVideoUrl(immediateUrl);
       setActiveCall('video');
       setCallPhase('ringing');
       callPhaseRef.current = 'ringing';
       startRingtone();
+      startLocalCameraPreview();
 
-      if (navigator.mediaDevices?.getUserMedia) {
-        void navigator.mediaDevices
-          .getUserMedia({video: {facingMode: 'user'}, audio: false})
-          .then((stream) => {
-            if (callSessionTokenRef.current !== token) {
-              stream.getTracks().forEach((t) => t.stop());
-              return;
-            }
-            localStreamRef.current = stream;
-            if (localVideoRef.current) {
-              localVideoRef.current.srcObject = stream;
-            }
-            setHasLocalCamera(true);
-          })
-          .catch(() => {
-            setHasLocalCamera(false);
-          });
-      }
-
-      let resolvedCustomUrl = customCall.videoUrl || '';
-      if (!resolvedCustomUrl && customCall.videoId) {
-        resolvedCustomUrl =
-          (await resolveFirestoreVideoUrl(
-            customCall.videoId,
-            customCall.videoMimeType,
-          )) || '';
-        if (callSessionTokenRef.current !== token) return;
-        if (resolvedCustomUrl) {
-          setRemoteVideoUrl(resolvedCustomUrl);
-        }
+      if (!immediateUrl && customCall.videoId) {
+        void resolveVideoUrlFast(customCall.videoId).then((resolved) => {
+          if (callSessionTokenRef.current === token && resolved) {
+            setRemoteVideoUrl(resolved);
+          }
+        });
       }
 
       const ringMs = Math.max(1, welcomeCallConfig.ringDurationSec || 5) * 1000;
       const maxCallSec = Math.max(1, Math.round(customCall.durationMin)) * 60;
 
-      phaseTimeoutRef.current = window.setTimeout(() => {
-        if (callSessionTokenRef.current !== token) return;
-
-        stopRingtone();
-        connectedAtMsRef.current = Date.now();
-        setCallPhase('connected');
-        callPhaseRef.current = 'connected';
-        setCallElapsedSec(0);
-
-        void service.markCustomCallUsed();
-        void service.markWelcomeCallUsed();
-
-        const remoteEl = remoteVideoRef.current;
-        if (remoteEl && (resolvedCustomUrl || remoteEl.src)) {
-          remoteEl.currentTime = 0;
-          remoteEl.muted = !isSpeakerOnRef.current;
-          void remoteEl.play().catch(() => {
-            remoteEl.muted = true;
-            setIsSpeakerOn(false);
-            isSpeakerOnRef.current = false;
-            void remoteEl.play().catch(() => {});
-          });
-        }
-
-        const startTime = Date.now();
-        callTickIntervalRef.current = window.setInterval(() => {
-          if (callSessionTokenRef.current !== token) return;
-          const elapsed = Math.floor((Date.now() - startTime) / 1000);
-          if (elapsed >= maxCallSec) {
-            finishAndCloseCall(undefined);
-            return;
-          }
-          setCallElapsedSec(elapsed);
-        }, 250);
-      }, ringMs);
+      scheduleConnectedVideoTransition({
+        token,
+        ringMs,
+        maxCallSec,
+        hasVideoSource: Boolean(immediateUrl || customCall.videoId),
+        onConnected: () => {
+          void service.markCustomCallUsed();
+          void service.markWelcomeCallUsed();
+        },
+        onMaxDuration: () => finishAndCloseCall(undefined),
+      });
       return;
     }
 
@@ -400,19 +542,13 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
       return;
     }
 
-    setRemoteVideoUrl(welcomeCallConfig.videoUrl || '');
     const alreadyUsed = await service.hasUsedWelcomeCall();
     if (callSessionTokenRef.current !== token) return;
-
-    const hasWelcomeVideo =
-      welcomeCallConfig.enabled &&
-      Boolean(welcomeCallConfig.videoId || welcomeCallConfig.videoUrl);
 
     if (alreadyUsed) {
       activeCallModeRef.current = 'repeat';
       activeCallTypeRef.current = 'video';
       connectedAtMsRef.current = null;
-      // 2nd+ call: brief calling screen, auto-disconnect, and send repeatCall reply
       setActiveCall('video');
       setCallPhase('repeat-disconnecting');
       callPhaseRef.current = 'repeat-disconnecting';
@@ -425,94 +561,86 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
       return;
     }
 
+    let effectiveCallConfig = welcomeCallConfig;
+    const cachedImmediateUrl =
+      effectiveCallConfig.enabled && effectiveCallConfig.videoId
+        ? effectiveCallConfig.videoUrl ||
+          prefetchedVideoUrlsRef.current[effectiveCallConfig.videoId] ||
+          ''
+        : '';
+
+    const hasWelcomeVideo =
+      effectiveCallConfig.enabled &&
+      Boolean(effectiveCallConfig.videoId || effectiveCallConfig.videoUrl);
+
     activeCallModeRef.current = 'welcome';
     activeCallTypeRef.current = 'video';
     connectedAtMsRef.current = null;
-    // 1st call: ring for ringDurationSec (default 5s), show own camera PiP, then play saved video for callDurationSec (default 30s)
+    setRemoteVideoUrl(cachedImmediateUrl);
     setActiveCall('video');
     setCallPhase('ringing');
     callPhaseRef.current = 'ringing';
     startRingtone();
+    startLocalCameraPreview();
 
-    // Start front camera preview in corner PiP
-    if (navigator.mediaDevices?.getUserMedia) {
-      void navigator.mediaDevices
-        .getUserMedia({video: {facingMode: 'user'}, audio: false})
-        .then((stream) => {
-          if (callSessionTokenRef.current !== token) {
-            stream.getTracks().forEach((t) => t.stop());
-            return;
-          }
-          localStreamRef.current = stream;
-          if (localVideoRef.current) {
-            localVideoRef.current.srcObject = stream;
-          }
-          setHasLocalCamera(true);
-        })
-        .catch(() => {
-          setHasLocalCamera(false);
-        });
-    }
-
-    let resolvedUrl = welcomeCallConfig.videoUrl || '';
-    if (!resolvedUrl && welcomeCallConfig.videoId) {
-      resolvedUrl =
-        (await resolveFirestoreVideoUrl(
-          welcomeCallConfig.videoId,
-          welcomeCallConfig.videoMimeType,
-        )) || '';
-      if (callSessionTokenRef.current !== token) return;
-      if (resolvedUrl) {
-        setRemoteVideoUrl(resolvedUrl);
-      }
-    }
-
-    const ringMs = Math.max(1, welcomeCallConfig.ringDurationSec || 5) * 1000;
-    const maxCallSec = Math.max(5, welcomeCallConfig.callDurationSec || 30);
-
-    phaseTimeoutRef.current = window.setTimeout(() => {
-      if (callSessionTokenRef.current !== token) return;
-
-      stopRingtone();
-      connectedAtMsRef.current = Date.now();
-      setCallPhase('connected');
-      callPhaseRef.current = 'connected';
-      setCallElapsedSec(0);
-
-      if (hasWelcomeVideo) {
-        void service.markWelcomeCallUsed();
-      }
-
-      const remoteEl = remoteVideoRef.current;
-      if (remoteEl && (resolvedUrl || remoteEl.src)) {
-        remoteEl.currentTime = 0;
-        remoteEl.muted = !isSpeakerOnRef.current;
-        void remoteEl.play().catch(() => {
-          remoteEl.muted = true;
-          setIsSpeakerOn(false);
-          isSpeakerOnRef.current = false;
-          void remoteEl.play().catch(() => {});
-        });
-      }
-
-      const startTime = Date.now();
-      callTickIntervalRef.current = window.setInterval(() => {
-        if (callSessionTokenRef.current !== token) return;
-        const elapsed = Math.floor((Date.now() - startTime) / 1000);
-        if (elapsed >= maxCallSec) {
-          finishAndCloseCall(hasWelcomeVideo ? 'afterCall' : undefined);
-          return;
+    if (effectiveCallConfig.enabled && effectiveCallConfig.videoId && !cachedImmediateUrl) {
+      void resolveVideoUrlFast(effectiveCallConfig.videoId).then((resolved) => {
+        if (callSessionTokenRef.current === token && resolved) {
+          setRemoteVideoUrl(resolved);
         }
-        setCallElapsedSec(elapsed);
-      }, 250);
-    }, ringMs);
+      });
+    }
+
+    // Also pull latest call settings in parallel during ringtone in case Admin updated moments ago
+    void service
+      .getWelcomeCallConfig()
+      .then((freshCfg) => {
+        if (callSessionTokenRef.current !== token) return;
+        if (
+          freshCfg.enabled !== effectiveCallConfig.enabled ||
+          freshCfg.videoId !== effectiveCallConfig.videoId
+        ) {
+          effectiveCallConfig = freshCfg;
+          if (!freshCfg.enabled || !freshCfg.videoId) {
+            setRemoteVideoUrl('');
+          } else if (freshCfg.videoUrl) {
+            setRemoteVideoUrl(freshCfg.videoUrl);
+          }
+        }
+      })
+      .catch(() => {});
+
+    const ringMs = Math.max(1, effectiveCallConfig.ringDurationSec || 5) * 1000;
+    const maxCallSec = Math.max(5, effectiveCallConfig.callDurationSec || 30);
+
+    scheduleConnectedVideoTransition({
+      token,
+      ringMs,
+      maxCallSec,
+      hasVideoSource: hasWelcomeVideo,
+      onConnected: () => {
+        if (
+          effectiveCallConfig.enabled &&
+          Boolean(effectiveCallConfig.videoId || effectiveCallConfig.videoUrl)
+        ) {
+          void service.markWelcomeCallUsed();
+        }
+      },
+      onMaxDuration: () =>
+        finishAndCloseCall(
+          effectiveCallConfig.enabled &&
+            Boolean(effectiveCallConfig.videoId || effectiveCallConfig.videoUrl)
+            ? 'afterCall'
+            : undefined,
+        ),
+    });
   }, [
     activeCall,
     conversation,
     finishAndCloseCall,
+    scheduleConnectedVideoTransition,
     startRingtone,
     stopCallResources,
-    stopRingtone,
     welcomeCallConfig,
   ]);
 
@@ -589,7 +717,9 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
 
   const showLiveVideoLayout =
     activeCall === 'video' &&
-    (callPhase === 'ringing' || callPhase === 'connected');
+    (callPhase === 'ringing' ||
+      callPhase === 'connecting' ||
+      callPhase === 'connected');
 
   const pipClassName =
     'absolute top-[calc(1rem+env(safe-area-inset-top))] right-4 w-28 h-40 sm:w-32 sm:h-44 rounded-2xl overflow-hidden border border-white/25 shadow-2xl z-20 bg-[#151922] cursor-pointer active:scale-[0.97] transition-all';
@@ -826,14 +956,26 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
                       playsInline
                       loop
                       preload="auto"
-                      className={`w-full h-full object-cover transition-opacity duration-300 ${
-                        callPhase === 'connected' ? 'opacity-100' : 'opacity-0'
+                      onLoadedData={() => {
+                        if (callPhase === 'connected') {
+                          setIsRemoteVideoFrameReady(true);
+                        }
+                      }}
+                      onPlaying={() => {
+                        setIsRemoteVideoFrameReady(true);
+                      }}
+                      className={`w-full h-full object-cover transition-opacity duration-200 ${
+                        callPhase === 'connected' && isRemoteVideoFrameReady
+                          ? 'opacity-100'
+                          : 'opacity-0'
                       }`}
                     />
                   ) : null}
 
-                  {/* Ringing / Avatar backdrop when ringing or if no video */}
-                  {(callPhase === 'ringing' || !remoteVideoUrl) && (
+                  {/* Ringing / Connecting Avatar backdrop until first video frame renders */}
+                  {(callPhase !== 'connected' ||
+                    !remoteVideoUrl ||
+                    !isRemoteVideoFrameReady) && (
                     <div className="absolute inset-0 flex items-center justify-center bg-[#0A0F14]">
                       <div className="relative flex items-center justify-center">
                         <span
@@ -945,9 +1087,11 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
                       ? 'Unavailable · Disconnecting...'
                       : callPhase === 'connected'
                         ? formatTimer(callElapsedSec)
-                        : isOnline
-                          ? 'Ringing...'
-                          : 'Offline'}
+                        : callPhase === 'connecting'
+                          ? 'Connecting...'
+                          : isOnline
+                            ? 'Ringing...'
+                            : 'Offline'}
                 </p>
               </div>
             </div>

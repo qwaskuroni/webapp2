@@ -49,8 +49,9 @@ import {
   compressLogoForFirestore,
   deleteVideoFromFirestore,
   mediaExistsOnHosting,
+  prefetchVideoForInstantPlayback,
   resolveFirestoreAudioUrl,
-  resolveFirestoreVideoUrl,
+  resolveVideoUrlFast,
   uploadAudioToFirestore,
   uploadVideoToFirestore,
 } from './firebaseMedia';
@@ -70,7 +71,7 @@ const VIDEO_GALLERY_CACHE_KEY = 'chat_video_gallery_hosting_v1';
 const SEQUENCE_CACHE_TTL_MS = 5 * 60 * 1000;
 const KEYWORD_REPLIES_CACHE_TTL_MS = 15 * 1000;
 const VIDEO_GALLERY_CACHE_TTL_MS = 5 * 60 * 1000;
-const SETTINGS_CACHE_TTL_MS = 3 * 60 * 1000;
+const LIVE_SETTINGS_SYNC_INTERVAL_MS = 8_000;
 
 const STAGE_COMPLETED_FIELD_MAP: Partial<Record<SequenceKey, string>> = {
   welcome: 'welcomeSent',
@@ -412,6 +413,14 @@ class HostingMessagingService implements MessagingService {
   private brandListeners = new Set<(profile: BrandProfile) => void>();
   private apkListeners = new Set<(info: AndroidApkConfig) => void>();
   private welcomeCallListeners = new Set<(config: WelcomeCallConfig) => void>();
+  private lastBrandSignature = '';
+  private lastWelcomeCallSignature = '';
+  private lastApkSignature = '';
+  private settingsSyncTimer: number | null = null;
+  private settingsSyncListenersAttached = false;
+  private brandRefreshInFlight: Promise<void> | null = null;
+  private welcomeCallRefreshInFlight: Promise<void> | null = null;
+  private apkRefreshInFlight: Promise<void> | null = null;
   private sequenceMemoryCache = new Map<
     string,
     {config: WelcomeConfig; cachedAt: number}
@@ -563,6 +572,14 @@ class HostingMessagingService implements MessagingService {
         : null;
       this.latestConvSummary = normalizedConv;
       this.emitCustomerConversation();
+
+      if (
+        normalizedConv?.codeStatus === 'approved' &&
+        normalizedConv.customCallVideoId &&
+        !normalizedConv.customCallUsed
+      ) {
+        void prefetchVideoForInstantPlayback(normalizedConv.customCallVideoId);
+      }
 
       const mapped = await normalizeServerMessages(
         Array.isArray(data.messages) ? data.messages : [],
@@ -1495,7 +1512,18 @@ class HostingMessagingService implements MessagingService {
           }
         }
 
-        const config = await this.getSequenceConfig(effectiveKey, false);
+        const shouldForceRefresh =
+          typeof navigator === 'undefined' || navigator.onLine !== false;
+        let config: WelcomeConfig;
+        try {
+          config = await this.getSequenceConfig(
+            effectiveKey,
+            false,
+            shouldForceRefresh,
+          );
+        } catch {
+          config = await this.getSequenceConfig(effectiveKey, false, false);
+        }
         if (this.sequenceEpoch !== epoch) return;
 
         if (!config.enabled) {
@@ -1624,10 +1652,16 @@ class HostingMessagingService implements MessagingService {
         if (this.sequenceEpoch !== epoch) return;
 
         let config: KeywordRepliesConfig;
+        const shouldForceRefresh =
+          typeof navigator === 'undefined' || navigator.onLine !== false;
         try {
-          config = await this.getKeywordRepliesConfig(false, false);
+          config = await this.getKeywordRepliesConfig(false, shouldForceRefresh);
         } catch {
-          return;
+          try {
+            config = await this.getKeywordRepliesConfig(false, false);
+          } catch {
+            return;
+          }
         }
         if (this.sequenceEpoch !== epoch) return;
 
@@ -2177,6 +2211,100 @@ class HostingMessagingService implements MessagingService {
     return this.hydrateKeywordRepliesAudioUrls(normalized, true);
   }
 
+  private computeBrandSignature(profile: BrandProfile): string {
+    return `${profile.displayName}::${profile.appName || ''}::${profile.logoDataUrl}::${profile.appIconDataUrl || ''}::${profile.updatedAt || 0}`;
+  }
+
+  private computeWelcomeCallSignature(config: WelcomeCallConfig): string {
+    return `${config.enabled ? 1 : 0}::${config.videoId}::${config.videoMimeType}::${config.videoDurationSec}::${config.callDurationSec}::${config.ringDurationSec}::${config.updatedAt || 0}`;
+  }
+
+  private computeApkSignature(info: AndroidApkConfig): string {
+    return `${info.available ? 1 : 0}::${info.enabled ? 1 : 0}::${info.fileId}::${info.fileName}::${info.appName}::${info.version}::${info.sizeBytes}::${info.updatedAt}`;
+  }
+
+  private handleSettingsSyncEvent = (): void => {
+    if (
+      typeof document !== 'undefined' &&
+      document.visibilityState !== 'visible'
+    ) {
+      return;
+    }
+    this.triggerAllActiveSettingsRefresh();
+  };
+
+  private triggerAllActiveSettingsRefresh(): void {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return;
+    }
+    if (this.brandListeners.size > 0) {
+      void this.refreshBrandProfileFromHosting();
+    }
+    if (this.welcomeCallListeners.size > 0) {
+      void this.refreshWelcomeCallConfigFromHosting();
+    }
+    if (this.apkListeners.size > 0) {
+      void this.refreshApkInfoFromHosting();
+    }
+  }
+
+  private startSettingsSyncIfNeeded(): void {
+    if (
+      this.brandListeners.size === 0 &&
+      this.welcomeCallListeners.size === 0 &&
+      this.apkListeners.size === 0
+    ) {
+      return;
+    }
+    if (typeof window !== 'undefined' && !this.settingsSyncListenersAttached) {
+      this.settingsSyncListenersAttached = true;
+      window.addEventListener('focus', this.handleSettingsSyncEvent);
+      window.addEventListener('online', this.handleSettingsSyncEvent);
+      if (typeof document !== 'undefined') {
+        document.addEventListener(
+          'visibilitychange',
+          this.handleSettingsSyncEvent,
+        );
+      }
+    }
+    if (this.settingsSyncTimer === null && typeof window !== 'undefined') {
+      this.settingsSyncTimer = window.setInterval(() => {
+        if (
+          typeof document !== 'undefined' &&
+          document.visibilityState !== 'visible'
+        ) {
+          return;
+        }
+        this.triggerAllActiveSettingsRefresh();
+      }, LIVE_SETTINGS_SYNC_INTERVAL_MS);
+    }
+  }
+
+  private stopSettingsSyncIfIdle(): void {
+    if (
+      this.brandListeners.size > 0 ||
+      this.welcomeCallListeners.size > 0 ||
+      this.apkListeners.size > 0
+    ) {
+      return;
+    }
+    if (this.settingsSyncTimer !== null && typeof window !== 'undefined') {
+      window.clearInterval(this.settingsSyncTimer);
+      this.settingsSyncTimer = null;
+    }
+    if (this.settingsSyncListenersAttached && typeof window !== 'undefined') {
+      this.settingsSyncListenersAttached = false;
+      window.removeEventListener('focus', this.handleSettingsSyncEvent);
+      window.removeEventListener('online', this.handleSettingsSyncEvent);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener(
+          'visibilitychange',
+          this.handleSettingsSyncEvent,
+        );
+      }
+    }
+  }
+
   private parseWelcomeCallData(
     data: Record<string, unknown> | undefined,
   ): WelcomeCallConfig {
@@ -2199,6 +2327,8 @@ class HostingMessagingService implements MessagingService {
       typeof data?.ringDurationSec === 'number'
         ? Math.max(1, Math.min(30, Math.round(data.ringDurationSec)))
         : 5;
+    const updatedAt =
+      typeof data?.updatedAt === 'number' ? data.updatedAt : undefined;
 
     return {
       enabled,
@@ -2208,7 +2338,65 @@ class HostingMessagingService implements MessagingService {
       videoDurationSec,
       callDurationSec,
       ringDurationSec,
+      updatedAt,
     };
+  }
+
+  private async refreshWelcomeCallConfigFromHosting(): Promise<void> {
+    if (this.welcomeCallRefreshInFlight) {
+      return this.welcomeCallRefreshInFlight;
+    }
+    const task = (async () => {
+      try {
+        const raw = await this.fetchJson<Record<string, unknown>>(
+          '/api/settings/welcome-call',
+        );
+        const parsed = this.parseWelcomeCallData(raw);
+        try {
+          window.localStorage.setItem(
+            WELCOME_CALL_CACHE_KEY,
+            JSON.stringify({...parsed, _fetchedAt: Date.now()}),
+          );
+        } catch {
+          // Ignore storage quota errors
+        }
+
+        const nextSig = this.computeWelcomeCallSignature(parsed);
+        const changed = nextSig !== this.lastWelcomeCallSignature;
+        if (changed) {
+          this.lastWelcomeCallSignature = nextSig;
+          this.welcomeCallListeners.forEach((cb) => cb(parsed));
+        }
+
+        if (parsed.videoId) {
+          const fastUrl = await resolveVideoUrlFast(parsed.videoId).catch(
+            () => null,
+          );
+          if (changed && fastUrl) {
+            this.welcomeCallListeners.forEach((cb) =>
+              cb({...parsed, videoUrl: fastUrl}),
+            );
+          }
+          if (parsed.enabled) {
+            const cachedBlobUrl = await prefetchVideoForInstantPlayback(
+              parsed.videoId,
+            ).catch(() => null);
+            if (cachedBlobUrl && cachedBlobUrl !== fastUrl) {
+              this.welcomeCallListeners.forEach((cb) =>
+                cb({...parsed, videoUrl: cachedBlobUrl}),
+              );
+            }
+          }
+        }
+      } catch {
+        // Keep cached config when offline
+      } finally {
+        this.welcomeCallRefreshInFlight = null;
+      }
+    })();
+
+    this.welcomeCallRefreshInFlight = task;
+    return task;
   }
 
   async getWelcomeCallConfig(): Promise<WelcomeCallConfig> {
@@ -2216,12 +2404,22 @@ class HostingMessagingService implements MessagingService {
       '/api/settings/welcome-call',
     );
     const parsed = this.parseWelcomeCallData(raw);
+    try {
+      window.localStorage.setItem(
+        WELCOME_CALL_CACHE_KEY,
+        JSON.stringify({...parsed, _fetchedAt: Date.now()}),
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+    this.lastWelcomeCallSignature = this.computeWelcomeCallSignature(parsed);
     if (parsed.videoId) {
       parsed.videoUrl =
-        (await resolveFirestoreVideoUrl(
-          parsed.videoId,
-          parsed.videoMimeType,
-        ).catch(() => null)) ?? undefined;
+        (await resolveVideoUrlFast(parsed.videoId).catch(() => null)) ??
+        undefined;
+      if (parsed.enabled) {
+        void prefetchVideoForInstantPlayback(parsed.videoId);
+      }
     }
     return parsed;
   }
@@ -2272,6 +2470,10 @@ class HostingMessagingService implements MessagingService {
     );
 
     const savedBase = this.parseWelcomeCallData(savedRaw);
+    if (!savedBase.updatedAt) {
+      savedBase.updatedAt = Date.now();
+    }
+    this.lastWelcomeCallSignature = this.computeWelcomeCallSignature(savedBase);
     try {
       window.localStorage.setItem(
         WELCOME_CALL_CACHE_KEY,
@@ -2282,10 +2484,9 @@ class HostingMessagingService implements MessagingService {
     }
 
     const videoUrl = savedBase.videoId
-      ? ((await resolveFirestoreVideoUrl(
-          savedBase.videoId,
-          savedBase.videoMimeType,
-        ).catch(() => undefined)) ?? undefined)
+      ? ((await resolveVideoUrlFast(savedBase.videoId).catch(
+          () => undefined,
+        )) ?? undefined)
       : undefined;
     const saved: WelcomeCallConfig = {...savedBase, videoUrl};
     this.welcomeCallListeners.forEach((cb) => cb(saved));
@@ -2297,7 +2498,6 @@ class HostingMessagingService implements MessagingService {
   ): UnsubscribeFn {
     this.welcomeCallListeners.add(listener);
     let active = true;
-    let isCacheFresh = false;
 
     try {
       const cachedRaw = window.localStorage.getItem(WELCOME_CALL_CACHE_KEY);
@@ -2306,58 +2506,35 @@ class HostingMessagingService implements MessagingService {
           _fetchedAt?: number;
         };
         const parsed = this.parseWelcomeCallData(rawObj);
-        isCacheFresh =
-          typeof rawObj._fetchedAt === 'number' &&
-          Date.now() - rawObj._fetchedAt < SETTINGS_CACHE_TTL_MS;
+        if (!this.lastWelcomeCallSignature) {
+          this.lastWelcomeCallSignature =
+            this.computeWelcomeCallSignature(parsed);
+        }
         listener(parsed);
         if (parsed.videoId) {
-          void resolveFirestoreVideoUrl(parsed.videoId, parsed.videoMimeType)
+          void resolveVideoUrlFast(parsed.videoId)
             .then((url) => {
               if (active && url) {
                 listener({...parsed, videoUrl: url});
               }
             })
             .catch(() => {});
+          if (parsed.enabled) {
+            void prefetchVideoForInstantPlayback(parsed.videoId);
+          }
         }
       }
     } catch {
       // Ignore malformed cache
     }
 
-    if (!isCacheFresh) {
-      void this.fetchJson<Record<string, unknown>>('/api/settings/welcome-call')
-        .then((raw) => {
-          if (!active) return;
-          const parsed = this.parseWelcomeCallData(raw);
-          try {
-            window.localStorage.setItem(
-              WELCOME_CALL_CACHE_KEY,
-              JSON.stringify({...parsed, _fetchedAt: Date.now()}),
-            );
-          } catch {
-            // Ignore storage quota errors
-          }
-          this.welcomeCallListeners.forEach((cb) => cb(parsed));
-          if (parsed.videoId) {
-            void resolveFirestoreVideoUrl(parsed.videoId, parsed.videoMimeType)
-              .then((url) => {
-                if (active && url) {
-                  this.welcomeCallListeners.forEach((cb) =>
-                    cb({...parsed, videoUrl: url}),
-                  );
-                }
-              })
-              .catch(() => {});
-          }
-        })
-        .catch(() => {
-          // Keep cached config when offline
-        });
-    }
+    void this.refreshWelcomeCallConfigFromHosting();
+    this.startSettingsSyncIfNeeded();
 
     return () => {
       active = false;
       this.welcomeCallListeners.delete(listener);
+      this.stopSettingsSyncIfIdle();
     };
   }
 
@@ -2511,9 +2688,7 @@ class HostingMessagingService implements MessagingService {
       const videoFileName = conv.customCallVideoFileName || 'Video';
 
       const videoUrl =
-        (await resolveFirestoreVideoUrl(videoId, videoMimeType).catch(
-          () => null,
-        )) ?? undefined;
+        (await resolveVideoUrlFast(videoId).catch(() => null)) ?? undefined;
 
       return {
         videoId,
@@ -2650,12 +2825,56 @@ class HostingMessagingService implements MessagingService {
     }
   }
 
+  private async refreshBrandProfileFromHosting(): Promise<void> {
+    if (this.brandRefreshInFlight) {
+      return this.brandRefreshInFlight;
+    }
+    const task = (async () => {
+      try {
+        const data = await this.fetchJson<Record<string, unknown>>(
+          '/api/settings/branding',
+        );
+        const next: BrandProfile = {
+          displayName:
+            typeof data.displayName === 'string' ? data.displayName : '',
+          appName: typeof data.appName === 'string' ? data.appName : '',
+          logoDataUrl:
+            typeof data.logoDataUrl === 'string' ? data.logoDataUrl : '',
+          appIconDataUrl:
+            typeof data.appIconDataUrl === 'string'
+              ? data.appIconDataUrl
+              : '',
+          updatedAt:
+            typeof data.updatedAt === 'number' ? data.updatedAt : undefined,
+        };
+        try {
+          window.localStorage.setItem(
+            BRAND_CACHE_KEY,
+            JSON.stringify({...next, _fetchedAt: Date.now()}),
+          );
+        } catch {
+          // Ignore storage quota errors
+        }
+        const nextSig = this.computeBrandSignature(next);
+        if (nextSig !== this.lastBrandSignature) {
+          this.lastBrandSignature = nextSig;
+          this.brandListeners.forEach((cb) => cb(next));
+        }
+      } catch {
+        // Keep cached or default branding if offline
+      } finally {
+        this.brandRefreshInFlight = null;
+      }
+    })();
+
+    this.brandRefreshInFlight = task;
+    return task;
+  }
+
   subscribeBrandProfile(
     listener: (profile: BrandProfile) => void,
   ): UnsubscribeFn {
     this.brandListeners.add(listener);
-    let active = true;
-    let isCacheFresh = false;
 
     try {
       const cachedRaw = window.localStorage.getItem(BRAND_CACHE_KEY);
@@ -2663,10 +2882,7 @@ class HostingMessagingService implements MessagingService {
         const parsed = JSON.parse(cachedRaw) as Partial<BrandProfile> & {
           _fetchedAt?: number;
         };
-        isCacheFresh =
-          typeof parsed._fetchedAt === 'number' &&
-          Date.now() - parsed._fetchedAt < SETTINGS_CACHE_TTL_MS;
-        listener({
+        const cachedProfile: BrandProfile = {
           displayName:
             typeof parsed.displayName === 'string' ? parsed.displayName : '',
           appName: typeof parsed.appName === 'string' ? parsed.appName : '',
@@ -2676,45 +2892,24 @@ class HostingMessagingService implements MessagingService {
             typeof parsed.appIconDataUrl === 'string'
               ? parsed.appIconDataUrl
               : '',
-        });
+          updatedAt:
+            typeof parsed.updatedAt === 'number' ? parsed.updatedAt : undefined,
+        };
+        if (!this.lastBrandSignature) {
+          this.lastBrandSignature = this.computeBrandSignature(cachedProfile);
+        }
+        listener(cachedProfile);
       }
     } catch {
       // Ignore malformed cache
     }
 
-    if (!isCacheFresh) {
-      void this.fetchJson<Record<string, unknown>>('/api/settings/branding')
-        .then((data) => {
-          if (!active) return;
-          const next: BrandProfile = {
-            displayName:
-              typeof data.displayName === 'string' ? data.displayName : '',
-            appName: typeof data.appName === 'string' ? data.appName : '',
-            logoDataUrl:
-              typeof data.logoDataUrl === 'string' ? data.logoDataUrl : '',
-            appIconDataUrl:
-              typeof data.appIconDataUrl === 'string'
-                ? data.appIconDataUrl
-                : '',
-          };
-          try {
-            window.localStorage.setItem(
-              BRAND_CACHE_KEY,
-              JSON.stringify({...next, _fetchedAt: Date.now()}),
-            );
-          } catch {
-            // Ignore storage quota errors
-          }
-          this.brandListeners.forEach((cb) => cb(next));
-        })
-        .catch(() => {
-          // Keep cached or default branding if offline
-        });
-    }
+    void this.refreshBrandProfileFromHosting();
+    this.startSettingsSyncIfNeeded();
 
     return () => {
-      active = false;
       this.brandListeners.delete(listener);
+      this.stopSettingsSyncIfIdle();
     };
   }
 
@@ -2760,8 +2955,11 @@ class HostingMessagingService implements MessagingService {
         typeof res.appIconDataUrl === 'string'
           ? res.appIconDataUrl
           : appIconDataUrl,
+      updatedAt:
+        typeof res.updatedAt === 'number' ? res.updatedAt : Date.now(),
     };
 
+    this.lastBrandSignature = this.computeBrandSignature(saved);
     try {
       window.localStorage.setItem(
         BRAND_CACHE_KEY,
@@ -3107,6 +3305,29 @@ class HostingMessagingService implements MessagingService {
     }
   }
 
+  private async refreshApkInfoFromHosting(): Promise<void> {
+    if (this.apkRefreshInFlight) {
+      return this.apkRefreshInFlight;
+    }
+    const task = (async () => {
+      try {
+        const info = await this.getPublicApkInfo();
+        const nextSig = this.computeApkSignature(info);
+        if (nextSig !== this.lastApkSignature) {
+          this.lastApkSignature = nextSig;
+          this.apkListeners.forEach((cb) => cb(info));
+        }
+      } catch {
+        // Keep cached APK info if offline
+      } finally {
+        this.apkRefreshInFlight = null;
+      }
+    })();
+
+    this.apkRefreshInFlight = task;
+    return task;
+  }
+
   async getPublicApkInfo(): Promise<AndroidApkConfig> {
     const raw = await this.fetchJson<Record<string, unknown>>('/api/apk/info');
     const normalized = this.normalizeAndroidApkConfig(raw);
@@ -3118,13 +3339,16 @@ class HostingMessagingService implements MessagingService {
     listener: (info: AndroidApkConfig) => void,
   ): UnsubscribeFn {
     this.apkListeners.add(listener);
-    let active = true;
 
     try {
       const cachedRaw = window.localStorage.getItem(APK_CACHE_KEY);
       if (cachedRaw) {
         const parsed = JSON.parse(cachedRaw) as Record<string, unknown>;
-        listener(this.normalizeAndroidApkConfig(parsed));
+        const normalized = this.normalizeAndroidApkConfig(parsed);
+        if (!this.lastApkSignature) {
+          this.lastApkSignature = this.computeApkSignature(normalized);
+        }
+        listener(normalized);
       } else {
         listener(this.defaultAndroidApkConfig());
       }
@@ -3132,18 +3356,12 @@ class HostingMessagingService implements MessagingService {
       listener(this.defaultAndroidApkConfig());
     }
 
-    void this.getPublicApkInfo()
-      .then((info) => {
-        if (!active) return;
-        this.apkListeners.forEach((cb) => cb(info));
-      })
-      .catch(() => {
-        // Keep cached APK info if offline
-      });
+    void this.refreshApkInfoFromHosting();
+    this.startSettingsSyncIfNeeded();
 
     return () => {
-      active = false;
       this.apkListeners.delete(listener);
+      this.stopSettingsSyncIfIdle();
     };
   }
 
@@ -3152,6 +3370,7 @@ class HostingMessagingService implements MessagingService {
       '/api/admin/apk',
     );
     const normalized = this.normalizeAndroidApkConfig(raw);
+    this.lastApkSignature = this.computeApkSignature(normalized);
     this.writeApkCache(normalized);
     this.apkListeners.forEach((cb) => cb(normalized));
     return normalized;
@@ -3174,6 +3393,7 @@ class HostingMessagingService implements MessagingService {
       },
     );
     const normalized = this.normalizeAndroidApkConfig(raw);
+    this.lastApkSignature = this.computeApkSignature(normalized);
     this.writeApkCache(normalized);
     this.apkListeners.forEach((cb) => cb(normalized));
     return normalized;
@@ -3182,6 +3402,7 @@ class HostingMessagingService implements MessagingService {
   async deleteAdminApk(): Promise<void> {
     await this.adminFetchJson('/api/admin/apk', {method: 'DELETE'});
     const empty = this.defaultAndroidApkConfig();
+    this.lastApkSignature = this.computeApkSignature(empty);
     this.writeApkCache(empty);
     this.apkListeners.forEach((cb) => cb(empty));
   }

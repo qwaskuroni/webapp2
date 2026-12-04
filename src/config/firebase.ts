@@ -53,12 +53,16 @@ export async function performFullSystemRefresh(): Promise<void> {
   try {
     window.localStorage.removeItem('chat_brand_profile_v1');
     window.localStorage.removeItem('chat_welcome_call_config_v1');
+    window.localStorage.removeItem('chat_android_apk_info_v1');
+    window.localStorage.removeItem('chat_keyword_replies_hosting_v1');
+    window.localStorage.removeItem('chat_video_gallery_hosting_v1');
     const keysToRemove: string[] = [];
     for (let i = 0; i < window.localStorage.length; i++) {
       const k = window.localStorage.key(i);
       if (
         k &&
         (k.startsWith('chat_seq_cfg_v1_') ||
+          k.startsWith('chat_seq_cfg_hosting_v1_') ||
           k.startsWith('chat_fb_conn_tested_v1_') ||
           k.startsWith('chat_video_gallery_v1_'))
       ) {

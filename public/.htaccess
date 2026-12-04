@@ -9,7 +9,7 @@
     Header set Cache-Control "no-cache, no-store, must-revalidate"
   </FilesMatch>
   <FilesMatch "\.webmanifest$">
-    Header set Cache-Control "public, max-age=0, must-revalidate"
+    Header set Cache-Control "no-cache, no-store, must-revalidate"
   </FilesMatch>
 </IfModule>
 
@@ -24,6 +24,9 @@
   # Block direct public access to hosting storage data and git metadata
   RewriteRule ^api/data(/.*)?$ - [F,L]
   RewriteRule (^|/)\.git - [F,L]
+
+  # Serve dynamic PWA manifest reflecting latest Admin branding
+  RewriteRule ^manifest\.webmanifest$ /api/index.php [QSA,L]
 
   # Route /api/* requests to PHP hosting storage backend
   RewriteRule ^api(/.*)?$ /api/index.php [QSA,L]

@@ -87,7 +87,8 @@ export async function applyDynamicPwaBranding(
   const effectiveAppName = resolveEffectiveAppName(profile);
   const shortName = effectiveAppName.slice(0, 12);
   const iconSrc = (profile.appIconDataUrl || '').trim();
-  const signature = `${effectiveAppName}::${iconSrc}`;
+  const ver = profile.updatedAt ? String(profile.updatedAt) : '1';
+  const signature = `${effectiveAppName}::${iconSrc}::${ver}`;
 
   if (signature === lastAppliedSignature) return;
   lastAppliedSignature = signature;
@@ -97,7 +98,7 @@ export async function applyDynamicPwaBranding(
   updateMetaContent('meta[property="og:title"]', effectiveAppName);
 
   // Always preserve real HTTPS /manifest.webmanifest for Android Chrome WebAPK compatibility
-  upsertHeadLink('manifest', '/manifest.webmanifest');
+  upsertHeadLink('manifest', `/manifest.webmanifest?v=${encodeURIComponent(ver)}`);
 
   if (!iconSrc) {
     upsertHeadLink('apple-touch-icon', '/apple-touch-icon.png', {

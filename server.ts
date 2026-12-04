@@ -1262,7 +1262,115 @@ async function startServer(): Promise<void> {
     });
   });
 
-  // 2. Branding
+  // 2. Branding & Dynamic PWA Manifest / App Icon
+  app.get(
+    ['/manifest.webmanifest', '/api/branding/manifest.webmanifest'],
+    async (_req, res) => {
+      const branding = await readJsonFile<{
+        displayName?: string;
+        appName?: string;
+        appIconDataUrl?: string;
+        updatedAt?: number;
+      }>(path.join(STORE_DIR, 'branding.json'), {});
+      const appName = sanitizeStr(branding.appName, 64);
+      const displayName = sanitizeStr(branding.displayName, 64);
+      const effectiveName = appName || displayName || 'Messages';
+      const shortName = effectiveName.slice(0, 12);
+      const appIconDataUrl =
+        typeof branding.appIconDataUrl === 'string'
+          ? branding.appIconDataUrl.trim()
+          : '';
+      const updatedAt =
+        typeof branding.updatedAt === 'number' ? branding.updatedAt : 1;
+      const hasCustomPng = appIconDataUrl.startsWith('data:image/png;base64,');
+
+      const icons = hasCustomPng
+        ? [
+            {
+              src: `/api/branding/icon.png?s=192&v=${updatedAt}`,
+              sizes: '192x192',
+              type: 'image/png',
+              purpose: 'any',
+            },
+            {
+              src: `/api/branding/icon.png?s=512&v=${updatedAt}`,
+              sizes: '512x512',
+              type: 'image/png',
+              purpose: 'any',
+            },
+            {
+              src: `/api/branding/icon.png?s=maskable&v=${updatedAt}`,
+              sizes: '512x512',
+              type: 'image/png',
+              purpose: 'maskable',
+            },
+          ]
+        : [
+            {
+              src: '/pwa-192x192.png',
+              sizes: '192x192',
+              type: 'image/png',
+              purpose: 'any',
+            },
+            {
+              src: '/pwa-512x512.png',
+              sizes: '512x512',
+              type: 'image/png',
+              purpose: 'any',
+            },
+            {
+              src: '/pwa-maskable-512x512.png',
+              sizes: '512x512',
+              type: 'image/png',
+              purpose: 'maskable',
+            },
+          ];
+
+      res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.json({
+        id: '/',
+        name: effectiveName,
+        short_name: shortName,
+        description: 'A modern, mobile-first single-page messaging interface.',
+        start_url: '/',
+        scope: '/',
+        display: 'standalone',
+        display_override: ['standalone', 'minimal-ui'],
+        orientation: 'portrait-primary',
+        background_color: '#0B0D11',
+        theme_color: '#0B0D11',
+        prefer_related_applications: false,
+        icons,
+      });
+    },
+  );
+
+  app.get('/api/branding/icon.png', async (_req, res) => {
+    const branding = await readJsonFile<{appIconDataUrl?: string}>(
+      path.join(STORE_DIR, 'branding.json'),
+      {},
+    );
+    const appIconDataUrl =
+      typeof branding.appIconDataUrl === 'string'
+        ? branding.appIconDataUrl.trim()
+        : '';
+    const prefix = 'data:image/png;base64,';
+    if (appIconDataUrl.startsWith(prefix)) {
+      const buf = Buffer.from(appIconDataUrl.slice(prefix.length), 'base64');
+      if (buf.length > 8) {
+        res.setHeader('Content-Type', 'image/png');
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        res.send(buf);
+        return;
+      }
+    }
+    const fallback = path.join(__dirname, 'public', 'pwa-512x512.png');
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.sendFile(fallback);
+  });
+
   app.get('/api/settings/branding', async (_req, res) => {
     const branding = await readJsonFile(path.join(STORE_DIR, 'branding.json'), {
       displayName: '',

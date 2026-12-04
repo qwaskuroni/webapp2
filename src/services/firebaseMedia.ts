@@ -18,6 +18,7 @@ const missingAudioCache = new Map<string, number>();
 const missingVideoCache = new Map<string, number>();
 const pendingAudioProbes = new Map<string, Promise<string | null>>();
 const pendingVideoProbes = new Map<string, Promise<string | null>>();
+const pendingVideoPrefetches = new Map<string, Promise<string | null>>();
 
 function getHostingMediaUrl(mediaId: string): string {
   return `/api/media/${encodeURIComponent(mediaId)}`;
@@ -282,6 +283,79 @@ export async function resolveFirestoreVideoUrl(
 
   pendingVideoProbes.set(videoId, task);
   return task;
+}
+
+/**
+ * Downloads and stores the call video blob in IndexedDB ahead of time so
+ * when the customer answers/receives a call, playback starts in 0ms without
+ * network buffering delay.
+ */
+export async function prefetchVideoForInstantPlayback(
+  videoId: string,
+): Promise<string | null> {
+  const safeId = videoId.trim();
+  if (!safeId) return null;
+
+  const cached = await getMediaUrl(safeId);
+  if (cached) return cached;
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return null;
+  }
+
+  const missingAt = missingVideoCache.get(safeId);
+  if (missingAt && Date.now() - missingAt < NEGATIVE_CACHE_TTL_MS) {
+    return null;
+  }
+
+  const existing = pendingVideoPrefetches.get(safeId);
+  if (existing) return existing;
+
+  const task = (async (): Promise<string | null> => {
+    try {
+      const res = await fetch(getHostingMediaUrl(safeId), {
+        method: 'GET',
+        cache: 'force-cache',
+      });
+      if (!res.ok) {
+        if (res.status === 404) {
+          missingVideoCache.set(safeId, Date.now());
+        }
+        return null;
+      }
+      const blob = await res.blob();
+      if (blob.size <= 0 || blob.size > MAX_VIDEO_BYTES) {
+        return null;
+      }
+      missingVideoCache.delete(safeId);
+      return await saveMediaBlob(safeId, blob);
+    } catch {
+      return null;
+    } finally {
+      pendingVideoPrefetches.delete(safeId);
+    }
+  })();
+
+  pendingVideoPrefetches.set(safeId, task);
+  return task;
+}
+
+/**
+ * Resolves a call video URL without blocking on a separate HEAD round-trip:
+ * returns the local IndexedDB blob URL if prefetched, otherwise returns the
+ * direct Range-streaming URL immediately while prefetching in background.
+ */
+export async function resolveVideoUrlFast(
+  videoId: string,
+): Promise<string | null> {
+  const safeId = videoId.trim();
+  if (!safeId) return null;
+
+  const cached = await getMediaUrl(safeId);
+  if (cached) return cached;
+
+  void prefetchVideoForInstantPlayback(safeId);
+  return getHostingMediaUrl(safeId);
 }
 
 /**
