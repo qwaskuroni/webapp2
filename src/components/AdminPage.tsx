@@ -11,6 +11,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   Ban,
+  Bell,
   Check,
   ChevronDown,
   ChevronRight,
@@ -24,6 +25,7 @@ import {
   ImagePlus,
   KeyRound,
   LayoutDashboard,
+  ListFilter,
   LogIn,
   LogOut,
   Menu,
@@ -68,11 +70,13 @@ import {
 } from '../services/mediaStorage';
 import {getMessagingService} from '../services/messagingService';
 import type {
+  AdminFcmStatus,
   AndroidApkConfig,
   BrandProfile,
   ChatMessage,
   ConversationSummary,
   HostingStorageStats,
+  KeywordRepliesConfig,
   PwaInstallRecord,
   SequenceKey,
   VideoGalleryItem,
@@ -80,6 +84,7 @@ import type {
   WelcomeConfig,
 } from '../types/chat';
 import {AutoReplySetupCard} from './AutoReplySetupCard';
+import {KeywordRepliesPanel} from './KeywordRepliesPanel';
 import {MessageBubble} from './MessageBubble';
 
 interface AdminPageProps {
@@ -96,6 +101,7 @@ type AdminSection =
   | 'welcomeCall'
   | 'videoGallery'
   | 'postCode'
+  | 'keywordReplies'
   | 'androidApp'
   | 'branding'
   | 'firebase';
@@ -170,6 +176,8 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const [storageStatsError, setStorageStatsError] = useState<string | null>(
     null,
   );
+  const [fcmStatus, setFcmStatus] = useState<AdminFcmStatus | null>(null);
+  const [fcmStatusError, setFcmStatusError] = useState<string | null>(null);
   const [copiedHelperKey, setCopiedHelperKey] = useState<'domain' | null>(null);
 
   // Navigation & Drawer state
@@ -257,6 +265,14 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     postCodeReply: 'loading',
   });
   const [welcomeCallLoadState, setWelcomeCallLoadState] = useState<
+    'loading' | 'loaded' | 'error'
+  >('loading');
+  const [keywordRepliesConfig, setKeywordRepliesConfig] =
+    useState<KeywordRepliesConfig>({
+      enabled: true,
+      rules: [],
+    });
+  const [keywordRepliesLoadState, setKeywordRepliesLoadState] = useState<
     'loading' | 'loaded' | 'error'
   >('loading');
   const [firebaseLoadError, setFirebaseLoadError] = useState<string | null>(
@@ -464,6 +480,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     const service = getMessagingService();
     setFirebaseLoadError(null);
     setWelcomeCallLoadState('loading');
+    setKeywordRepliesLoadState('loading');
     setSequenceLoadStates({
       welcome: 'loading',
       secondReply: 'loading',
@@ -545,6 +562,19 @@ export const AdminPage: React.FC<AdminPageProps> = ({
         recordLoadError(err);
       });
 
+    void service
+      .getKeywordRepliesConfig(true, reloadNonce > 0)
+      .then((cfg) => {
+        if (!active) return;
+        setKeywordRepliesConfig(cfg);
+        setKeywordRepliesLoadState('loaded');
+      })
+      .catch((err) => {
+        if (!active) return;
+        setKeywordRepliesLoadState('error');
+        recordLoadError(err);
+      });
+
     return () => {
       active = false;
       unsubConversations();
@@ -595,15 +625,30 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const loadHostingStorageStats = async () => {
     setIsLoadingStorageStats(true);
     setStorageStatsError(null);
+    setFcmStatusError(null);
     try {
-      const stats = await getMessagingService().getHostingStorageStats();
-      setStorageStats(stats);
-    } catch (err) {
-      setStorageStatsError(
-        err instanceof Error
-          ? err.message
-          : 'Failed to load hosting server storage stats.',
-      );
+      const [statsResult, fcmResult] = await Promise.allSettled([
+        getMessagingService().getHostingStorageStats(),
+        getMessagingService().getAdminFcmStatus(),
+      ]);
+      if (statsResult.status === 'fulfilled') {
+        setStorageStats(statsResult.value);
+      } else {
+        setStorageStatsError(
+          statsResult.reason instanceof Error
+            ? statsResult.reason.message
+            : 'Failed to load hosting server storage stats.',
+        );
+      }
+      if (fcmResult.status === 'fulfilled') {
+        setFcmStatus(fcmResult.value);
+      } else {
+        setFcmStatusError(
+          fcmResult.reason instanceof Error
+            ? fcmResult.reason.message
+            : 'Failed to load FCM push status.',
+        );
+      }
     } finally {
       setIsLoadingStorageStats(false);
     }
@@ -786,6 +831,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     setSelectedSessionId(null);
     setThreadMessages([]);
     setStorageStats(null);
+    setFcmStatus(null);
   };
 
   const handleAddAuthorizedAdminEmail = async (e: React.FormEvent) => {
@@ -1808,6 +1854,21 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     countActiveItems(sequenceConfigs.codePrompt) +
     countActiveItems(sequenceConfigs.postCodeReply);
 
+  const activeKeywordRulesCount = useMemo(
+    () =>
+      keywordRepliesConfig.rules.filter(
+        (r) =>
+          r.enabled &&
+          r.keywords.length > 0 &&
+          r.messages.some((m) =>
+            m.type === 'audio'
+              ? Boolean(m.audio?.storageId)
+              : m.text.trim().length > 0,
+          ),
+      ).length,
+    [keywordRepliesConfig.rules],
+  );
+
   const setupTabs: Array<{
     key: 'welcome' | 'secondReply' | 'thirdReply' | 'fourthReply';
     tabLabel: string;
@@ -1967,6 +2028,15 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       description: 'Code box message & no-call reply',
       icon: KeyRound,
       meta: `${totalPostCodeItems}`,
+    },
+    {
+      id: 'keywordReplies',
+      label: 'Keyword Replies',
+      description: 'Custom triggers after stage 1–4 & code',
+      icon: ListFilter,
+      meta: keywordRepliesConfig.enabled
+        ? `${activeKeywordRulesCount}`
+        : 'Paused',
     },
     {
       id: 'androidApp',
@@ -4154,6 +4224,20 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                 </section>
               )}
 
+              {/* SECTION 5B: KEYWORD-BASED AUTO-REPLIES */}
+              {activeSection === 'keywordReplies' && (
+                <KeywordRepliesPanel
+                  config={keywordRepliesConfig}
+                  loadState={keywordRepliesLoadState}
+                  onSave={async (next) => {
+                    const saved =
+                      await getMessagingService().saveKeywordRepliesConfig(next);
+                    setKeywordRepliesConfig(saved);
+                    return saved;
+                  }}
+                />
+              )}
+
               {/* SECTION: ANDROID APP (.APK) UPLOAD & CUSTOMER DOWNLOAD */}
               {activeSection === 'androidApp' && (
                 <div className="space-y-5">
@@ -4806,6 +4890,84 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                         </p>
                       </div>
                     </div>
+                  </section>
+
+                  {/* Android FCM HTTP v1 Push Notification Status */}
+                  <section className="rounded-2xl bg-[#12151C] border border-white/[0.08] p-4 space-y-3">
+                    <div className="flex items-start gap-3">
+                      <div className="w-9 h-9 rounded-xl bg-[#0099FF]/15 border border-[#0099FF]/25 flex items-center justify-center text-[#38BDF8] shrink-0">
+                        <Bell className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <h2 className="text-sm font-semibold text-[#F3F5F8]">
+                            Android Push Notifications (FCM HTTP v1)
+                          </h2>
+                          <span
+                            className={`text-xs font-semibold ${
+                              fcmStatus?.configured
+                                ? 'text-emerald-400'
+                                : 'text-amber-300'
+                            }`}
+                          >
+                            {fcmStatus
+                              ? fcmStatus.configured
+                                ? 'Service Account Connected'
+                                : 'Credentials Needed'
+                              : 'Checking...'}
+                          </span>
+                        </div>
+                        <p className="mt-1 text-xs text-[#9CA3AF] leading-relaxed">
+                          Admin replies automatically dispatch push alerts to
+                          registered Android guest devices. Keep Firebase
+                          Service Account JSON outside{' '}
+                          <code className="text-[#E5E7EB]">public_html</code>.
+                        </p>
+                      </div>
+                    </div>
+
+                    {fcmStatusError ? (
+                      <div className="rounded-xl bg-rose-500/12 border border-rose-500/25 px-3 py-2 text-xs text-rose-200">
+                        {fcmStatusError}
+                      </div>
+                    ) : (
+                      fcmStatus && (
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1">
+                          <div className="rounded-xl bg-[#0E1117] border border-white/[0.07] p-3">
+                            <p className="text-[11px] text-[#9CA3AF]">
+                              Project ID
+                            </p>
+                            <p className="mt-1 text-xs font-mono text-[#F3F5F8] truncate">
+                              {fcmStatus.projectId || 'Not set'}
+                            </p>
+                          </div>
+                          <div className="rounded-xl bg-[#0E1117] border border-white/[0.07] p-3">
+                            <p className="text-[11px] text-[#9CA3AF]">
+                              Config Source
+                            </p>
+                            <p className="mt-1 text-xs font-mono text-[#F3F5F8] truncate">
+                              {fcmStatus.source || '—'}
+                            </p>
+                          </div>
+                          <div className="rounded-xl bg-[#0E1117] border border-white/[0.07] p-3">
+                            <p className="text-[11px] text-[#9CA3AF]">
+                              Registered Devices
+                            </p>
+                            <p className="mt-1 text-base font-semibold text-[#F3F5F8] tabular-nums">
+                              {fcmStatus.registeredDevicesCount}
+                            </p>
+                          </div>
+                          <div className="rounded-xl bg-[#0E1117] border border-white/[0.07] p-3">
+                            <p className="text-[11px] text-[#9CA3AF]">
+                              Linked Chats
+                            </p>
+                            <p className="mt-1 text-base font-semibold text-[#F3F5F8] tabular-nums">
+                              {fcmStatus.linkedConversationsCount}
+                            </p>
+                          </div>
+                        </div>
+                      )
+                    )}
                   </section>
 
                   {/* Admin Google Sign-In & Authorized Emails */}

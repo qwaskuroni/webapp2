@@ -1,5 +1,6 @@
 import {getAdminIdToken} from '../config/firebase';
 import type {
+  AdminFcmStatus,
   AdminSessionVerification,
   AndroidApkConfig,
   BrandProfile,
@@ -11,6 +12,8 @@ import type {
   ConversationSummary,
   CustomCustomerCall,
   HostingStorageStats,
+  KeywordRepliesConfig,
+  KeywordReplyRule,
   MessageStatus,
   MessagingService,
   PwaInstallPlatform,
@@ -25,6 +28,7 @@ import type {
   WelcomeConfig,
   WelcomeMessageItem,
 } from '../types/chat';
+import {matchKeywordReplyRule} from '../utils/keywordMatcher';
 import {
   clearCustomerLocalHistory,
   enqueueOutboxMessage,
@@ -60,9 +64,11 @@ const PENDING_REPLIES_PREFIX = 'chat_pending_replies_v1_';
 const PENDING_STAGE_PREFIX = 'chat_pending_stage_v1_';
 const PWA_INSTALL_SYNCED_PREFIX = 'chat_pwa_install_synced_v1_';
 const SEQUENCE_CACHE_PREFIX = 'chat_seq_cfg_hosting_v1_';
+const KEYWORD_REPLIES_CACHE_KEY = 'chat_keyword_replies_hosting_v1';
 const VIDEO_GALLERY_CACHE_KEY = 'chat_video_gallery_hosting_v1';
 
 const SEQUENCE_CACHE_TTL_MS = 5 * 60 * 1000;
+const KEYWORD_REPLIES_CACHE_TTL_MS = 15 * 1000;
 const VIDEO_GALLERY_CACHE_TTL_MS = 5 * 60 * 1000;
 const SETTINGS_CACHE_TTL_MS = 3 * 60 * 1000;
 
@@ -75,10 +81,12 @@ const STAGE_COMPLETED_FIELD_MAP: Partial<Record<SequenceKey, string>> = {
   postCodeReply: 'postCodeReplySent',
 };
 
+type AutoReplyDispatchKey = SequenceKey | 'keywordReply';
+
 interface PendingReplyItem {
   id: string;
   msgId: string;
-  key: SequenceKey;
+  key: AutoReplyDispatchKey;
   item: WelcomeMessageItem;
   messageKind?: 'standard' | 'codePrompt';
 }
@@ -408,6 +416,10 @@ class HostingMessagingService implements MessagingService {
     string,
     {config: WelcomeConfig; cachedAt: number}
   >();
+  private keywordRepliesMemoryCache: {
+    config: KeywordRepliesConfig;
+    cachedAt: number;
+  } | null = null;
   private videoGalleryMemoryCache: {
     items: VideoGalleryItem[];
     cachedAt: number;
@@ -968,6 +980,7 @@ class HostingMessagingService implements MessagingService {
     const msgId = createSafeId('msg');
     const now = Date.now();
     let triggerKey: SequenceKey | null = null;
+    let shouldCheckKeywordReply = false;
     let knownWelcomeSentForTrigger = false;
     let createdMessage: ChatMessage = {
       id: msgId,
@@ -1065,6 +1078,16 @@ class HostingMessagingService implements MessagingService {
             !wasPostCodeReplySent
           ) {
             triggerKey = 'postCodeReply';
+          } else if (
+            wasWelcomeSent &&
+            wasSecondSent &&
+            wasThirdSent &&
+            wasFourthSent &&
+            welcomeStageDone &&
+            wasCodePromptSent &&
+            trimmed.length > 0
+          ) {
+            shouldCheckKeywordReply = true;
           }
         }
       }
@@ -1128,6 +1151,14 @@ class HostingMessagingService implements MessagingService {
           triggerKey,
           reservationId,
           knownWelcomeSentForTrigger,
+        );
+      } else if (shouldCheckKeywordReply) {
+        const reservationId = createSafeId('kwres');
+        this.activeSequenceReservations.add(reservationId);
+        void this.triggerKeywordReplyIfMatched(
+          this.sessionId,
+          trimmed,
+          reservationId,
         );
       } else if (
         (loadPendingReplies(this.sessionId).length > 0 ||
@@ -1224,14 +1255,14 @@ class HostingMessagingService implements MessagingService {
 
   private async sendSingleSequenceItem(
     sessionId: string,
-    key: SequenceKey,
+    key: AutoReplyDispatchKey,
     item: WelcomeMessageItem,
     messageKind?: 'standard' | 'codePrompt',
     explicitMsgId?: string,
     _checkExistingBeforeWrite = false,
     markStageComplete = false,
   ): Promise<void> {
-    const idPrefixMap: Record<SequenceKey, string> = {
+    const idPrefixMap: Record<AutoReplyDispatchKey, string> = {
       welcome: 'wel',
       secondReply: 'seq2',
       thirdReply: 'seq3',
@@ -1240,11 +1271,13 @@ class HostingMessagingService implements MessagingService {
       repeatCall: 'rcall',
       codePrompt: 'cprompt',
       postCodeReply: 'pcode',
+      keywordReply: 'kwrep',
     };
     const msgId = explicitMsgId || createSafeId(idPrefixMap[key]);
-    const stageField = markStageComplete
-      ? STAGE_COMPLETED_FIELD_MAP[key]
-      : undefined;
+    const stageField =
+      markStageComplete && key !== 'keywordReply'
+        ? STAGE_COMPLETED_FIELD_MAP[key]
+        : undefined;
 
     const payload: Record<string, unknown> = {
       id: msgId,
@@ -1578,6 +1611,104 @@ class HostingMessagingService implements MessagingService {
     await task;
   }
 
+  private async triggerKeywordReplyIfMatched(
+    sessionId: string,
+    customerText: string,
+    reservationId: string,
+  ): Promise<void> {
+    const epoch = this.sequenceEpoch;
+    this.activeSequenceCount += 1;
+
+    const task = this.sequenceQueue.then(async () => {
+      try {
+        if (this.sequenceEpoch !== epoch) return;
+
+        let config: KeywordRepliesConfig;
+        try {
+          config = await this.getKeywordRepliesConfig(false, false);
+        } catch {
+          return;
+        }
+        if (this.sequenceEpoch !== epoch) return;
+
+        const match = matchKeywordReplyRule(customerText, config);
+        if (!match || match.activeMessages.length === 0) {
+          return;
+        }
+
+        const newEntries: PendingReplyItem[] = match.activeMessages.map(
+          (item) => {
+            const sanitizedAudio =
+              item.type === 'audio' && item.audio
+                ? {
+                    storageId: item.audio.storageId,
+                    fileName: item.audio.fileName,
+                    mimeType: item.audio.mimeType,
+                    durationSec: item.audio.durationSec,
+                  }
+                : undefined;
+            return {
+              id: createSafeId('kwpend'),
+              msgId: createSafeId('kwrep'),
+              key: 'keywordReply',
+              item: {
+                id: item.id,
+                type: item.type,
+                text: item.text,
+                audio: sanitizedAudio,
+              },
+            };
+          },
+        );
+
+        const mergedPending = [...loadPendingReplies(sessionId), ...newEntries];
+        savePendingReplies(sessionId, mergedPending);
+
+        for (let i = 0; i < newEntries.length; i++) {
+          if (this.sequenceEpoch !== epoch) break;
+          const entry = newEntries[i];
+
+          this.setRemoteTyping(true);
+          const delayMs = entry.item.type === 'audio' ? 5000 : 2000;
+          const shouldContinue = await this.waitWithEpoch(delayMs, epoch);
+          if (!shouldContinue) break;
+
+          await this.sendSingleSequenceItem(
+            sessionId,
+            'keywordReply',
+            entry.item,
+            undefined,
+            entry.msgId,
+            false,
+            false,
+          );
+
+          const remaining = loadPendingReplies(sessionId).filter(
+            (x) => x.id !== entry.id,
+          );
+          savePendingReplies(sessionId, remaining);
+        }
+      } catch {
+        if (
+          this.sequenceEpoch === epoch &&
+          loadPendingReplies(sessionId).length > 0 &&
+          (typeof navigator === 'undefined' || navigator.onLine)
+        ) {
+          this.schedulePendingResume(3000);
+        }
+      } finally {
+        this.activeSequenceReservations.delete(reservationId);
+        this.activeSequenceCount = Math.max(0, this.activeSequenceCount - 1);
+        if (this.activeSequenceCount === 0 || this.sequenceEpoch !== epoch) {
+          this.setRemoteTyping(false);
+        }
+      }
+    });
+
+    this.sequenceQueue = task.catch(() => {});
+    await task;
+  }
+
   async sendAdminReply(sessionId: string, text: string): Promise<void> {
     const trimmed = text.trim().slice(0, 4000);
     if (!trimmed) return;
@@ -1861,6 +1992,189 @@ class HostingMessagingService implements MessagingService {
 
   saveFourthReplyConfig(config: WelcomeConfig): Promise<WelcomeConfig> {
     return this.saveSequenceConfig('fourthReply', config);
+  }
+
+  private normalizeKeywordRepliesConfig(
+    raw: Record<string, unknown> | null | undefined,
+  ): KeywordRepliesConfig {
+    const enabled =
+      typeof raw?.enabled === 'boolean' ? raw.enabled : true;
+    const rawRules = Array.isArray(raw?.rules) ? raw.rules : [];
+    const rules: KeywordReplyRule[] = [];
+
+    for (const r of rawRules) {
+      if (!r || typeof r !== 'object') continue;
+      const obj = r as Record<string, unknown>;
+      const id =
+        typeof obj.id === 'string' && obj.id.trim()
+          ? obj.id.trim()
+          : createSafeId('kwrule');
+      const title = typeof obj.title === 'string' ? obj.title : '';
+      const ruleEnabled =
+        typeof obj.enabled === 'boolean' ? obj.enabled : true;
+      const keywords = Array.isArray(obj.keywords)
+        ? obj.keywords.filter(
+            (k): k is string => typeof k === 'string' && k.trim().length > 0,
+          )
+        : [];
+      const messages = Array.isArray(obj.messages)
+        ? (obj.messages as WelcomeMessageItem[])
+        : [];
+      const updatedAt =
+        typeof obj.updatedAt === 'number' ? obj.updatedAt : undefined;
+      rules.push({
+        id,
+        enabled: ruleEnabled,
+        title,
+        keywords,
+        messages,
+        updatedAt,
+      });
+    }
+
+    return {
+      enabled,
+      rules,
+      updatedAt:
+        typeof raw?.updatedAt === 'number' ? raw.updatedAt : undefined,
+    };
+  }
+
+  private stripKeywordRepliesAudioUrls(
+    cfg: KeywordRepliesConfig,
+  ): KeywordRepliesConfig {
+    return {
+      enabled: Boolean(cfg.enabled),
+      rules: cfg.rules.map((rule) => ({
+        ...rule,
+        messages: rule.messages.map((m) => ({
+          ...m,
+          audio: m.audio ? {...m.audio, url: undefined} : undefined,
+        })),
+      })),
+      updatedAt: cfg.updatedAt,
+    };
+  }
+
+  private writeKeywordRepliesCache(cfg: KeywordRepliesConfig): void {
+    const clean = this.stripKeywordRepliesAudioUrls(cfg);
+    const cachedAt = Date.now();
+    this.keywordRepliesMemoryCache = {config: clean, cachedAt};
+    try {
+      window.localStorage.setItem(
+        KEYWORD_REPLIES_CACHE_KEY,
+        JSON.stringify({config: clean, cachedAt}),
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  private readKeywordRepliesCache(): KeywordRepliesConfig | null {
+    if (
+      this.keywordRepliesMemoryCache &&
+      Date.now() - this.keywordRepliesMemoryCache.cachedAt <
+        KEYWORD_REPLIES_CACHE_TTL_MS
+    ) {
+      return this.keywordRepliesMemoryCache.config;
+    }
+    try {
+      const raw = window.localStorage.getItem(KEYWORD_REPLIES_CACHE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as {
+        config?: Record<string, unknown>;
+        cachedAt?: number;
+      };
+      if (
+        parsed?.config &&
+        typeof parsed.cachedAt === 'number' &&
+        Date.now() - parsed.cachedAt < KEYWORD_REPLIES_CACHE_TTL_MS
+      ) {
+        const normalized = this.normalizeKeywordRepliesConfig(parsed.config);
+        this.keywordRepliesMemoryCache = {
+          config: normalized,
+          cachedAt: parsed.cachedAt,
+        };
+        return normalized;
+      }
+    } catch {
+      // Ignore malformed cache
+    }
+    return null;
+  }
+
+  private async hydrateKeywordRepliesAudioUrls(
+    cfg: KeywordRepliesConfig,
+    resolveAudioUrls: boolean,
+  ): Promise<KeywordRepliesConfig> {
+    if (!resolveAudioUrls) return cfg;
+    const rules = await Promise.all(
+      cfg.rules.map(async (rule) => {
+        const hydrated = await this.hydrateSequenceAudioUrls(
+          {enabled: rule.enabled, messages: rule.messages},
+          true,
+        );
+        return {...rule, messages: hydrated.messages};
+      }),
+    );
+    return {
+      enabled: cfg.enabled,
+      rules,
+      updatedAt: cfg.updatedAt,
+    };
+  }
+
+  async getKeywordRepliesConfig(
+    resolveAudioUrls = true,
+    forceRefresh = false,
+  ): Promise<KeywordRepliesConfig> {
+    if (!forceRefresh) {
+      const cached = this.readKeywordRepliesCache();
+      if (cached) {
+        return this.hydrateKeywordRepliesAudioUrls(cached, resolveAudioUrls);
+      }
+    }
+
+    const raw = await this.fetchJson<Record<string, unknown>>(
+      '/api/settings/keyword-replies',
+    );
+    const normalized = this.normalizeKeywordRepliesConfig(raw);
+    this.writeKeywordRepliesCache(normalized);
+    return this.hydrateKeywordRepliesAudioUrls(normalized, resolveAudioUrls);
+  }
+
+  async saveKeywordRepliesConfig(
+    config: KeywordRepliesConfig,
+  ): Promise<KeywordRepliesConfig> {
+    for (const rule of config.rules) {
+      for (const item of rule.messages) {
+        if (item.type === 'audio' && item.audio?.storageId) {
+          const exists = await mediaExistsOnHosting(item.audio.storageId);
+          if (!exists) {
+            const blob = await getAudioBlob(item.audio.storageId);
+            if (blob) {
+              await uploadAudioToFirestore(
+                item.audio.storageId,
+                blob,
+                item.audio.mimeType,
+              );
+            }
+          }
+        }
+      }
+    }
+
+    const clean = this.stripKeywordRepliesAudioUrls(config);
+    const savedRaw = await this.adminFetchJson<Record<string, unknown>>(
+      '/api/admin/settings/keyword-replies',
+      {
+        method: 'PUT',
+        body: JSON.stringify(clean),
+      },
+    );
+    const normalized = this.normalizeKeywordRepliesConfig(savedRaw);
+    this.writeKeywordRepliesCache(normalized);
+    return this.hydrateKeywordRepliesAudioUrls(normalized, true);
   }
 
   private parseWelcomeCallData(
@@ -2704,6 +3018,10 @@ class HostingMessagingService implements MessagingService {
 
   async getHostingStorageStats(): Promise<HostingStorageStats> {
     return this.adminFetchJson<HostingStorageStats>('/api/admin/storage-stats');
+  }
+
+  async getAdminFcmStatus(): Promise<AdminFcmStatus> {
+    return this.adminFetchJson<AdminFcmStatus>('/api/admin/fcm/status');
   }
 
   async verifyAdminSession(): Promise<AdminSessionVerification> {

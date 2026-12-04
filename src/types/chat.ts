@@ -64,6 +64,34 @@ export interface WelcomeConfig {
   messages: WelcomeMessageItem[];
 }
 
+export interface KeywordReplyRule {
+  id: string;
+  enabled: boolean;
+  title: string;
+  keywords: string[];
+  messages: WelcomeMessageItem[];
+  updatedAt?: number;
+}
+
+export interface KeywordRepliesConfig {
+  enabled: boolean;
+  rules: KeywordReplyRule[];
+  updatedAt?: number;
+}
+
+export interface AdminFcmStatus {
+  configured: boolean;
+  source: string;
+  projectId: string;
+  phpExtensions?: {
+    openssl: boolean;
+    curl: boolean;
+  };
+  nodeRuntime?: boolean;
+  registeredDevicesCount: number;
+  linkedConversationsCount: number;
+}
+
 export interface CustomCustomerCall {
   videoId: string;
   videoFileName: string;
@@ -304,6 +332,14 @@ export interface MessagingService {
   renameVideoGalleryItem(videoId: string, title: string): Promise<void>;
   deleteVideoGalleryItem(videoId: string): Promise<void>;
   getHostingStorageStats(): Promise<HostingStorageStats>;
+  getKeywordRepliesConfig(
+    resolveAudioUrls?: boolean,
+    forceRefresh?: boolean,
+  ): Promise<KeywordRepliesConfig>;
+  saveKeywordRepliesConfig(
+    config: KeywordRepliesConfig,
+  ): Promise<KeywordRepliesConfig>;
+  getAdminFcmStatus(): Promise<AdminFcmStatus>;
   verifyAdminSession(): Promise<AdminSessionVerification>;
   updateAuthorizedAdminEmails(adminEmails: string[]): Promise<string[]>;
 }

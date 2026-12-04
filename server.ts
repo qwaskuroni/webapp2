@@ -19,6 +19,7 @@ const APPLET_CONFIG_FILE = path.join(__dirname, 'firebase-applet-config.json');
 const STORE_DIR = path.join(__dirname, 'data', 'hosting-store');
 const ADMIN_AUTH_FILE = path.join(STORE_DIR, 'admin-auth.json');
 const APK_CONFIG_FILE = path.join(STORE_DIR, 'apk_config.json');
+const KEYWORD_REPLIES_FILE = path.join(STORE_DIR, 'keyword_replies.json');
 const MEDIA_DIR = path.join(STORE_DIR, 'media');
 const CONV_DIR = path.join(STORE_DIR, 'conversations');
 const SEQ_DIR = path.join(STORE_DIR, 'sequences');
@@ -1390,6 +1391,113 @@ async function startServer(): Promise<void> {
       updatedAt: Date.now(),
     };
     await writeJsonFile(path.join(SEQ_DIR, `${key}.json`), saved);
+    res.json(saved);
+  });
+
+  // 4b. Keyword-based auto-replies (triggered after built-in stages finish)
+  app.get('/api/settings/keyword-replies', async (_req, res) => {
+    const cfg = await readJsonFile<{
+      enabled?: boolean;
+      rules?: unknown[];
+      updatedAt?: number;
+    }>(KEYWORD_REPLIES_FILE, {
+      enabled: true,
+      rules: [],
+      updatedAt: Date.now(),
+    });
+    res.json({
+      enabled: cfg.enabled !== undefined ? Boolean(cfg.enabled) : true,
+      rules: Array.isArray(cfg.rules) ? cfg.rules : [],
+      updatedAt: Number(cfg.updatedAt ?? Date.now()),
+    });
+  });
+
+  app.put('/api/admin/settings/keyword-replies', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawRules = Array.isArray(body.rules) ? body.rules : [];
+    const cleanRules: Array<Record<string, unknown>> = [];
+
+    for (const rawRuleObj of rawRules) {
+      if (!rawRuleObj || typeof rawRuleObj !== 'object' || cleanRules.length >= 100) {
+        continue;
+      }
+      const rawRule = rawRuleObj as Record<string, unknown>;
+      const rawId = typeof rawRule.id === 'string' ? rawRule.id.trim() : '';
+      const ruleId = isValidId(rawId)
+        ? rawId
+        : `kwrule_${crypto.randomBytes(6).toString('hex')}`;
+      const ruleTitle = sanitizeStr(rawRule.title, 80);
+      const ruleEnabled =
+        rawRule.enabled !== undefined ? Boolean(rawRule.enabled) : true;
+
+      const rawKeywords = Array.isArray(rawRule.keywords) ? rawRule.keywords : [];
+      const cleanKeywords: string[] = [];
+      const seenKw = new Set<string>();
+      for (const rawKw of rawKeywords) {
+        if (typeof rawKw !== 'string' && typeof rawKw !== 'number') continue;
+        const kw = sanitizeStr(String(rawKw), 120);
+        if (!kw) continue;
+        const kwKey = kw.toLowerCase();
+        if (seenKw.has(kwKey)) continue;
+        seenKw.add(kwKey);
+        cleanKeywords.push(kw);
+        if (cleanKeywords.length >= 50) break;
+      }
+
+      const rawMsgs = Array.isArray(rawRule.messages) ? rawRule.messages : [];
+      const cleanMsgs: unknown[] = [];
+      for (const rawItem of rawMsgs) {
+        if (!rawItem || typeof rawItem !== 'object' || cleanMsgs.length >= 20) {
+          continue;
+        }
+        const item = rawItem as Record<string, unknown>;
+        const rawItemId = typeof item.id === 'string' ? item.id.trim() : '';
+        const itemId = isValidId(rawItemId)
+          ? rawItemId
+          : `kwm_${crypto.randomBytes(6).toString('hex')}`;
+        const type = item.type === 'audio' ? 'audio' : 'text';
+        const entry: Record<string, unknown> = {
+          id: itemId,
+          type,
+          text: typeof item.text === 'string' ? item.text.slice(0, 4000) : '',
+        };
+        if (type === 'audio' && item.audio && typeof item.audio === 'object') {
+          const a = item.audio as Record<string, unknown>;
+          const storageId = sanitizeStr(a.storageId, 128);
+          if (storageId && isValidId(storageId)) {
+            entry.audio = {
+              storageId,
+              fileName: sanitizeStr(a.fileName, 200) || 'audio.mp3',
+              mimeType: sanitizeStr(a.mimeType, 100) || 'audio/mpeg',
+              durationSec: Math.max(
+                0,
+                Math.min(3600, Math.round(Number(a.durationSec ?? 0) || 0)),
+              ),
+            };
+          }
+        }
+        cleanMsgs.push(entry);
+      }
+
+      cleanRules.push({
+        id: ruleId,
+        enabled: ruleEnabled,
+        title: ruleTitle,
+        keywords: cleanKeywords,
+        messages: cleanMsgs,
+        updatedAt: Date.now(),
+      });
+    }
+
+    const saved = {
+      enabled: body.enabled !== undefined ? Boolean(body.enabled) : true,
+      rules: cleanRules,
+      updatedAt: Date.now(),
+    };
+    await withLock('keyword_replies', async () => {
+      await writeJsonFile(KEYWORD_REPLIES_FILE, saved);
+    });
     res.json(saved);
   });
 

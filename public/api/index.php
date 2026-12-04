@@ -14,6 +14,7 @@ const FIREBASE_PROJECT_ID = 'gen-lang-client-0798809632';
 const DATA_DIR = __DIR__ . '/data';
 const ADMIN_AUTH_FILE = DATA_DIR . '/admin-auth.json';
 const APK_CONFIG_FILE = DATA_DIR . '/apk_config.json';
+const KEYWORD_REPLIES_FILE = DATA_DIR . '/keyword_replies.json';
 const MEDIA_DIR = DATA_DIR . '/media';
 const CONV_DIR = DATA_DIR . '/conversations';
 const SEQ_DIR = DATA_DIR . '/sequences';
@@ -1390,6 +1391,114 @@ if (preg_match('#^/admin/settings/sequences/([a-zA-Z0-9_-]+)$#', $route, $m) && 
         'updatedAt' => nowMs(),
     ];
     writeJsonFile(SEQ_DIR . '/' . $key . '.json', $saved);
+    sendJson(200, $saved);
+}
+
+// 4b. Keyword-based auto-replies (triggered after built-in stages finish)
+if ($method === 'GET' && $route === '/settings/keyword-replies') {
+    $cfg = readJsonFile(KEYWORD_REPLIES_FILE, [
+        'enabled' => true,
+        'rules' => [],
+        'updatedAt' => nowMs(),
+    ]);
+    if (!is_array($cfg)) {
+        $cfg = ['enabled' => true, 'rules' => [], 'updatedAt' => nowMs()];
+    }
+    sendJson(200, [
+        'enabled' => isset($cfg['enabled']) ? (bool) $cfg['enabled'] : true,
+        'rules' => is_array($cfg['rules'] ?? null) ? array_values($cfg['rules']) : [],
+        'updatedAt' => (int) ($cfg['updatedAt'] ?? nowMs()),
+    ]);
+}
+
+if ($method === 'PUT' && $route === '/admin/settings/keyword-replies') {
+    requireAdmin();
+    $body = readJsonBody();
+    $rawRules = is_array($body['rules'] ?? null) ? $body['rules'] : [];
+    $cleanRules = [];
+
+    foreach ($rawRules as $rawRule) {
+        if (!is_array($rawRule) || count($cleanRules) >= 100) {
+            continue;
+        }
+        $ruleIdRaw = trim((string) ($rawRule['id'] ?? ''));
+        $ruleId = isValidId($ruleIdRaw)
+            ? $ruleIdRaw
+            : ('kwrule_' . bin2hex(random_bytes(6)));
+        $ruleTitle = mb_substr(trim((string) ($rawRule['title'] ?? '')), 0, 80);
+        $ruleEnabled = isset($rawRule['enabled']) ? (bool) $rawRule['enabled'] : true;
+
+        $rawKeywords = is_array($rawRule['keywords'] ?? null) ? $rawRule['keywords'] : [];
+        $cleanKeywords = [];
+        $seenKw = [];
+        foreach ($rawKeywords as $rawKw) {
+            if (!is_string($rawKw) && !is_numeric($rawKw)) {
+                continue;
+            }
+            $kw = mb_substr(trim((string) $rawKw), 0, 120);
+            if ($kw === '') {
+                continue;
+            }
+            $kwKey = function_exists('mb_strtolower') ? mb_strtolower($kw, 'UTF-8') : strtolower($kw);
+            if (isset($seenKw[$kwKey])) {
+                continue;
+            }
+            $seenKw[$kwKey] = true;
+            $cleanKeywords[] = $kw;
+            if (count($cleanKeywords) >= 50) {
+                break;
+            }
+        }
+
+        $rawMsgs = is_array($rawRule['messages'] ?? null) ? $rawRule['messages'] : [];
+        $cleanMsgs = [];
+        foreach ($rawMsgs as $item) {
+            if (!is_array($item) || count($cleanMsgs) >= 20) {
+                continue;
+            }
+            $itemIdRaw = trim((string) ($item['id'] ?? ''));
+            $itemId = isValidId($itemIdRaw)
+                ? $itemIdRaw
+                : ('kwm_' . bin2hex(random_bytes(6)));
+            $type = ($item['type'] ?? 'text') === 'audio' ? 'audio' : 'text';
+            $entry = [
+                'id' => $itemId,
+                'type' => $type,
+                'text' => mb_substr((string) ($item['text'] ?? ''), 0, 4000),
+            ];
+            if ($type === 'audio' && is_array($item['audio'] ?? null)) {
+                $a = $item['audio'];
+                $storageId = mb_substr(trim((string) ($a['storageId'] ?? '')), 0, 128);
+                if ($storageId !== '' && isValidId($storageId)) {
+                    $entry['audio'] = [
+                        'storageId' => $storageId,
+                        'fileName' => mb_substr(trim((string) ($a['fileName'] ?? 'audio.mp3')), 0, 200),
+                        'mimeType' => mb_substr(trim((string) ($a['mimeType'] ?? 'audio/mpeg')), 0, 100),
+                        'durationSec' => max(0, min(3600, (int) round((float) ($a['durationSec'] ?? 0)))),
+                    ];
+                }
+            }
+            $cleanMsgs[] = $entry;
+        }
+
+        $cleanRules[] = [
+            'id' => $ruleId,
+            'enabled' => $ruleEnabled,
+            'title' => $ruleTitle,
+            'keywords' => $cleanKeywords,
+            'messages' => $cleanMsgs,
+            'updatedAt' => nowMs(),
+        ];
+    }
+
+    $saved = [
+        'enabled' => isset($body['enabled']) ? (bool) $body['enabled'] : true,
+        'rules' => $cleanRules,
+        'updatedAt' => nowMs(),
+    ];
+    withFileLock('keyword_replies', function () use ($saved) {
+        writeJsonFile(KEYWORD_REPLIES_FILE, $saved);
+    });
     sendJson(200, $saved);
 }
 
