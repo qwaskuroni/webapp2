@@ -6,8 +6,10 @@ import {
   Phone,
   PhoneOff,
   RefreshCw,
+  SwitchCamera,
   User,
   Video,
+  VideoOff,
   Volume2,
   VolumeX,
   X,
@@ -68,6 +70,11 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   const [callElapsedSec, setCallElapsedSec] = useState<number>(0);
   const [swappedView, setSwappedView] = useState<boolean>(false);
   const [hasLocalCamera, setHasLocalCamera] = useState<boolean>(false);
+  const [isLocalCameraOff, setIsLocalCameraOff] = useState<boolean>(false);
+  const [cameraFacingMode, setCameraFacingMode] = useState<'user' | 'environment'>(
+    'user',
+  );
+  const [isSwitchingCamera, setIsSwitchingCamera] = useState<boolean>(false);
   const [remoteVideoUrl, setRemoteVideoUrl] = useState<string>('');
   const [isRemoteVideoFrameReady, setIsRemoteVideoFrameReady] =
     useState<boolean>(false);
@@ -90,6 +97,9 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   const connectedAtMsRef = useRef<number | null>(null);
   const followUpSentRef = useRef<boolean>(false);
   const callSessionTokenRef = useRef<number>(0);
+  const cameraOpTokenRef = useRef<number>(0);
+  const cameraFacingModeRef = useRef<'user' | 'environment'>('user');
+  const isLocalCameraOffRef = useRef<boolean>(false);
   const prefetchedVideoUrlsRef = useRef<Record<string, string>>({});
 
   const displayName = brandProfile.displayName.trim() || 'Messages';
@@ -136,6 +146,18 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
     }
   }, []);
 
+  const stopLocalCameraStream = useCallback(() => {
+    cameraOpTokenRef.current += 1;
+    if (localStreamRef.current) {
+      localStreamRef.current.getTracks().forEach((track) => track.stop());
+      localStreamRef.current = null;
+    }
+    if (localVideoRef.current) {
+      localVideoRef.current.srcObject = null;
+    }
+    setHasLocalCamera(false);
+  }, []);
+
   const stopCallResources = useCallback(() => {
     callSessionTokenRef.current += 1;
     stopRingtone();
@@ -147,22 +169,176 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
       window.clearInterval(callTickIntervalRef.current);
       callTickIntervalRef.current = null;
     }
-    if (localStreamRef.current) {
-      localStreamRef.current.getTracks().forEach((track) => track.stop());
-      localStreamRef.current = null;
-    }
-    if (localVideoRef.current) {
-      localVideoRef.current.srcObject = null;
-    }
+    stopLocalCameraStream();
     if (remoteVideoRef.current) {
       remoteVideoRef.current.pause();
       if (remoteVideoRef.current.currentTime > 0) {
         remoteVideoRef.current.currentTime = 0;
       }
     }
+    isLocalCameraOffRef.current = false;
+    cameraFacingModeRef.current = 'user';
+    setIsLocalCameraOff(false);
+    setCameraFacingMode('user');
+    setIsSwitchingCamera(false);
     setIsRemoteVideoFrameReady(false);
-    setHasLocalCamera(false);
-  }, [stopRingtone]);
+  }, [stopLocalCameraStream, stopRingtone]);
+
+  const openLocalCameraStream = useCallback(
+    async (
+      facingMode: 'user' | 'environment',
+      callToken: number,
+      options?: {strictFacing?: boolean; deviceId?: string},
+    ): Promise<boolean> => {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        setHasLocalCamera(false);
+        return false;
+      }
+
+      // Stop active tracks before acquiring another camera sensor on mobile browsers
+      if (localStreamRef.current) {
+        localStreamRef.current.getTracks().forEach((track) => track.stop());
+        localStreamRef.current = null;
+      }
+      if (localVideoRef.current) {
+        localVideoRef.current.srcObject = null;
+      }
+
+      const camOpToken = ++cameraOpTokenRef.current;
+
+      const constraints: MediaTrackConstraints = options?.deviceId
+        ? {deviceId: {exact: options.deviceId}}
+        : options?.strictFacing
+          ? {facingMode: {exact: facingMode}}
+          : {facingMode};
+
+      let stream: MediaStream | null = null;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: constraints,
+          audio: false,
+        });
+      } catch {
+        stream = null;
+      }
+
+      if (!stream) {
+        if (
+          callSessionTokenRef.current === callToken &&
+          cameraOpTokenRef.current === camOpToken &&
+          !options?.strictFacing
+        ) {
+          setHasLocalCamera(false);
+        }
+        return false;
+      }
+
+      if (
+        callSessionTokenRef.current !== callToken ||
+        cameraOpTokenRef.current !== camOpToken ||
+        isLocalCameraOffRef.current
+      ) {
+        stream.getTracks().forEach((track) => track.stop());
+        return false;
+      }
+
+      const videoTrack = stream.getVideoTracks()[0];
+      const detectedFacing = videoTrack?.getSettings?.().facingMode;
+      const resolvedFacing: 'user' | 'environment' =
+        detectedFacing === 'environment' || detectedFacing === 'user'
+          ? detectedFacing
+          : facingMode;
+
+      cameraFacingModeRef.current = resolvedFacing;
+      setCameraFacingMode(resolvedFacing);
+      localStreamRef.current = stream;
+      if (localVideoRef.current) {
+        localVideoRef.current.srcObject = stream;
+      }
+      setHasLocalCamera(true);
+      return true;
+    },
+    [],
+  );
+
+  const handleToggleLocalCamera = useCallback(() => {
+    if (activeCall !== 'video') return;
+    if (isLocalCameraOffRef.current) {
+      isLocalCameraOffRef.current = false;
+      setIsLocalCameraOff(false);
+      const token = callSessionTokenRef.current;
+      void openLocalCameraStream(cameraFacingModeRef.current, token, {
+        strictFacing: false,
+      });
+    } else {
+      isLocalCameraOffRef.current = true;
+      setIsLocalCameraOff(true);
+      setIsSwitchingCamera(false);
+      stopLocalCameraStream();
+    }
+  }, [activeCall, openLocalCameraStream, stopLocalCameraStream]);
+
+  const handleSwitchLocalCamera = useCallback(async () => {
+    if (
+      activeCall !== 'video' ||
+      isLocalCameraOffRef.current ||
+      isSwitchingCamera
+    ) {
+      return;
+    }
+
+    const callToken = callSessionTokenRef.current;
+    const prevMode = cameraFacingModeRef.current;
+    const nextMode: 'user' | 'environment' =
+      prevMode === 'user' ? 'environment' : 'user';
+    const prevDeviceId = localStreamRef.current
+      ?.getVideoTracks()[0]
+      ?.getSettings?.().deviceId;
+
+    setIsSwitchingCamera(true);
+    try {
+      const switchedByFacing = await openLocalCameraStream(
+        nextMode,
+        callToken,
+        {strictFacing: true},
+      );
+      if (switchedByFacing || callSessionTokenRef.current !== callToken) {
+        return;
+      }
+
+      // Fallback for WebViews/devices where facingMode exact isn't supported
+      if (navigator.mediaDevices?.enumerateDevices) {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const videoInputs = devices.filter(
+          (d) => d.kind === 'videoinput' && Boolean(d.deviceId),
+        );
+        if (videoInputs.length > 1) {
+          const currentIndex = videoInputs.findIndex(
+            (d) => d.deviceId === prevDeviceId,
+          );
+          const nextDevice =
+            videoInputs[(currentIndex + 1) % videoInputs.length];
+          const switchedById = await openLocalCameraStream(
+            nextMode,
+            callToken,
+            {deviceId: nextDevice.deviceId},
+          );
+          if (switchedById || callSessionTokenRef.current !== callToken) {
+            return;
+          }
+        }
+      }
+
+      // Restore previous camera cleanly on single-camera devices
+      if (!isLocalCameraOffRef.current && callSessionTokenRef.current === callToken) {
+        await openLocalCameraStream(prevMode, callToken, {strictFacing: false});
+      }
+    } finally {
+      if (callSessionTokenRef.current === callToken) {
+        setIsSwitchingCamera(false);
+      }
+    }
+  }, [activeCall, isSwitchingCamera, openLocalCameraStream]);
 
   const startRingtone = useCallback(() => {
     stopRingtone();
@@ -457,23 +633,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
     if (callSessionTokenRef.current !== token) return;
 
     const startLocalCameraPreview = () => {
-      if (!navigator.mediaDevices?.getUserMedia) return;
-      void navigator.mediaDevices
-        .getUserMedia({video: {facingMode: 'user'}, audio: false})
-        .then((stream) => {
-          if (callSessionTokenRef.current !== token) {
-            stream.getTracks().forEach((t) => t.stop());
-            return;
-          }
-          localStreamRef.current = stream;
-          if (localVideoRef.current) {
-            localVideoRef.current.srcObject = stream;
-          }
-          setHasLocalCamera(true);
-        })
-        .catch(() => {
-          setHasLocalCamera(false);
-        });
+      void openLocalCameraStream('user', token, {strictFacing: false});
     };
 
     if (customCall) {
@@ -638,6 +798,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
     activeCall,
     conversation,
     finishAndCloseCall,
+    openLocalCameraStream,
     scheduleConnectedVideoTransition,
     startRingtone,
     stopCallResources,
@@ -1040,15 +1201,48 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
                     autoPlay
                     playsInline
                     muted
-                    className={`w-full h-full object-cover -scale-x-100 ${
-                      hasLocalCamera ? 'opacity-100' : 'opacity-0'
-                    }`}
+                    className={`w-full h-full object-cover ${
+                      cameraFacingMode === 'user' ? '-scale-x-100' : ''
+                    } ${hasLocalCamera && !isLocalCameraOff ? 'opacity-100' : 'opacity-0'}`}
                   />
 
-                  {!hasLocalCamera && (
+                  {(!hasLocalCamera || isLocalCameraOff) && (
                     <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-[#161B24] text-[#9CA3AF]">
-                      <User className="w-8 h-8 stroke-[1.5]" />
-                      <span className="text-[11px]">You</span>
+                      {isLocalCameraOff ? (
+                        <>
+                          <VideoOff
+                            className={
+                              swappedView
+                                ? 'w-10 h-10 stroke-[1.5]'
+                                : 'w-7 h-7 stroke-[1.5]'
+                            }
+                          />
+                          <span
+                            className={
+                              swappedView ? 'text-xs font-medium' : 'text-[11px]'
+                            }
+                          >
+                            Camera off
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <User
+                            className={
+                              swappedView
+                                ? 'w-10 h-10 stroke-[1.5]'
+                                : 'w-8 h-8 stroke-[1.5]'
+                            }
+                          />
+                          <span
+                            className={
+                              swappedView ? 'text-xs font-medium' : 'text-[11px]'
+                            }
+                          >
+                            You
+                          </span>
+                        </>
+                      )}
                     </div>
                   )}
 
@@ -1115,15 +1309,23 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
             )}
 
             {/* Bottom Call Controls */}
-            <div className="relative z-10 px-6 pb-[calc(2.25rem+env(safe-area-inset-bottom))] flex justify-center">
-              <div className="w-full max-w-xs rounded-3xl bg-[#161B24]/90 backdrop-blur-md border border-white/[0.1] px-6 py-4 flex items-center justify-around shadow-2xl">
+            <div className="relative z-10 px-4 sm:px-6 pb-[calc(2.25rem+env(safe-area-inset-bottom))] flex justify-center">
+              <div
+                className={`w-full rounded-3xl bg-[#161B24]/90 backdrop-blur-md border border-white/[0.1] flex items-center justify-around shadow-2xl ${
+                  showLiveVideoLayout
+                    ? 'max-w-sm px-3 sm:px-5 py-3.5 sm:py-4'
+                    : 'max-w-xs px-6 py-4'
+                }`}
+              >
                 <button
                   type="button"
                   onClick={() => setIsSpeakerOn((prev) => !prev)}
                   aria-label={
                     isSpeakerOn ? 'Turn speaker off' : 'Turn speaker on'
                   }
-                  className={`w-12 h-12 rounded-full flex items-center justify-center transition-colors ${
+                  className={`${
+                    showLiveVideoLayout ? 'w-11 h-11 sm:w-12 sm:h-12' : 'w-12 h-12'
+                  } rounded-full flex items-center justify-center transition-colors ${
                     isSpeakerOn
                       ? 'bg-white text-[#0B0D11]'
                       : 'bg-white/[0.1] text-[#F3F5F8] hover:bg-white/[0.16]'
@@ -1136,11 +1338,54 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
                   )}
                 </button>
 
+                {showLiveVideoLayout && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleToggleLocalCamera}
+                      aria-label={
+                        isLocalCameraOff ? 'Turn camera on' : 'Turn camera off'
+                      }
+                      title={
+                        isLocalCameraOff ? 'Turn camera on' : 'Turn camera off'
+                      }
+                      className={`w-11 h-11 sm:w-12 sm:h-12 rounded-full flex items-center justify-center transition-colors ${
+                        isLocalCameraOff
+                          ? 'bg-white text-[#0B0D11]'
+                          : 'bg-white/[0.1] text-[#F3F5F8] hover:bg-white/[0.16]'
+                      }`}
+                    >
+                      {isLocalCameraOff ? (
+                        <VideoOff className="w-5 h-5" />
+                      ) : (
+                        <Video className="w-5 h-5" />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={isLocalCameraOff || isSwitchingCamera}
+                      onClick={() => void handleSwitchLocalCamera()}
+                      aria-label="Switch camera"
+                      title="Switch camera (Front / Back)"
+                      className="w-11 h-11 sm:w-12 sm:h-12 rounded-full flex items-center justify-center bg-white/[0.1] text-[#F3F5F8] hover:bg-white/[0.16] active:scale-95 disabled:opacity-40 disabled:pointer-events-none transition-all"
+                    >
+                      <SwitchCamera
+                        className={`w-5 h-5 ${
+                          isSwitchingCamera ? 'animate-pulse' : ''
+                        }`}
+                      />
+                    </button>
+                  </>
+                )}
+
                 <button
                   type="button"
                   onClick={() => setIsMuted((prev) => !prev)}
                   aria-label={isMuted ? 'Unmute microphone' : 'Mute microphone'}
-                  className={`w-12 h-12 rounded-full flex items-center justify-center transition-colors ${
+                  className={`${
+                    showLiveVideoLayout ? 'w-11 h-11 sm:w-12 sm:h-12' : 'w-12 h-12'
+                  } rounded-full flex items-center justify-center transition-colors ${
                     isMuted
                       ? 'bg-white text-[#0B0D11]'
                       : 'bg-white/[0.1] text-[#F3F5F8] hover:bg-white/[0.16]'
@@ -1157,7 +1402,9 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
                   type="button"
                   onClick={handleManualHangup}
                   aria-label="End call"
-                  className="w-12 h-12 rounded-full bg-rose-600 hover:bg-rose-500 active:scale-95 text-white flex items-center justify-center transition-all shadow-lg shadow-rose-900/40"
+                  className={`${
+                    showLiveVideoLayout ? 'w-11 h-11 sm:w-12 sm:h-12' : 'w-12 h-12'
+                  } rounded-full bg-rose-600 hover:bg-rose-500 active:scale-95 text-white flex items-center justify-center transition-all shadow-lg shadow-rose-900/40`}
                 >
                   <PhoneOff className="w-5 h-5" />
                 </button>
