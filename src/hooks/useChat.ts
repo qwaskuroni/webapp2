@@ -49,6 +49,8 @@ export function useChat() {
 
   const sendMessage = useCallback(
     async (payload: string | SendMessagePayload): Promise<boolean> => {
+      if (conversation?.blocked) return false;
+
       const normalized: SendMessagePayload =
         typeof payload === 'string' ? {text: payload} : payload;
 
@@ -63,11 +65,13 @@ export function useChat() {
         const service = getMessagingService();
         await service.sendMessage(normalized);
         return true;
+      } catch {
+        return false;
       } finally {
         setIsSending(false);
       }
     },
-    [],
+    [conversation?.blocked],
   );
 
   const submitCode = useCallback(async (code: string): Promise<void> => {

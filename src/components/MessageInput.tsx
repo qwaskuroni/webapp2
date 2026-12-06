@@ -1,5 +1,6 @@
 import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {
+  Ban,
   Camera,
   CirclePlus,
   FileText,
@@ -18,6 +19,7 @@ import {unlockNotificationAudio} from '../utils/liveNotifications';
 interface MessageInputProps {
   onSend: (payload: SendMessagePayload) => Promise<boolean>;
   isSending: boolean;
+  isBlocked?: boolean;
 }
 
 const EMOJI_LIST = [
@@ -61,6 +63,7 @@ function formatTimer(seconds: number): string {
 export const MessageInput: React.FC<MessageInputProps> = ({
   onSend,
   isSending,
+  isBlocked = false,
 }) => {
   const [value, setValue] = useState('');
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
@@ -320,8 +323,42 @@ export const MessageInput: React.FC<MessageInputProps> = ({
     }
   };
 
+  useEffect(() => {
+    if (!isBlocked) return;
+    setShowEmojiPicker(false);
+    setShowPlusMenu(false);
+    shouldSendRecordingRef.current = false;
+    if (
+      mediaRecorderRef.current &&
+      mediaRecorderRef.current.state !== 'inactive'
+    ) {
+      mediaRecorderRef.current.stop();
+    } else {
+      cleanupRecordingResources();
+    }
+  }, [isBlocked, cleanupRecordingResources]);
+
   const hasContentToSend = value.trim().length > 0 || attachments.length > 0;
   const showSendButton = hasContentToSend || isRecording;
+
+  if (isBlocked) {
+    return (
+      <footer
+        ref={composerRef}
+        className="shrink-0 z-20 relative bg-[#0B0D11]/95 backdrop-blur-md px-3 sm:px-5 pt-2 pb-[calc(4.25rem+env(safe-area-inset-bottom))]"
+      >
+        <div
+          role="status"
+          className="min-h-[46px] rounded-[24px] bg-rose-500/10 border border-rose-500/25 px-4 py-2.5 flex items-center justify-center gap-2 text-center"
+        >
+          <Ban className="w-4 h-4 text-rose-400 shrink-0" />
+          <span className="text-xs sm:text-sm font-medium text-rose-200">
+            You can no longer send messages in this conversation.
+          </span>
+        </div>
+      </footer>
+    );
+  }
 
   return (
     <footer

@@ -22,6 +22,7 @@ import type {
 
 interface MessageBubbleProps {
   message: ChatMessage;
+  isBlocked?: boolean;
   submittedCode?: string;
   codeStatus?: CodeApplicationStatus;
   onSubmitCode?: (code: string) => Promise<void>;
@@ -300,6 +301,7 @@ const VoiceNotePlayer: React.FC<{audio: ChatAudio; isCustomer: boolean}> = ({
 
 export const MessageBubble: React.FC<MessageBubbleProps> = ({
   message,
+  isBlocked = false,
   submittedCode = '',
   codeStatus = 'none',
   onSubmitCode,
@@ -313,6 +315,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
 
   const handleApplyCode = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isBlocked) return;
     const cleaned = codeValue.replace(/[^0-9]/g, '').trim();
     if (!cleaned || !onSubmitCode || isApplyingCode) return;
     setCodeError(null);
@@ -482,16 +485,19 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                       pattern="[0-9]*"
                       maxLength={32}
                       value={codeValue}
+                      disabled={isBlocked}
                       onChange={(e) =>
                         setCodeValue(e.target.value.replace(/[^0-9]/g, ''))
                       }
-                      placeholder="Enter code number..."
+                      placeholder={
+                        isBlocked ? 'Messaging disabled' : 'Enter code number...'
+                      }
                       aria-label="Enter numeric code"
-                      className="min-w-0 flex-1 min-h-[40px] rounded-xl bg-[#0E1117] border border-white/[0.12] px-3 text-sm text-[#F3F5F8] placeholder:text-[#6B7280] tabular-nums focus:outline-none focus:border-[#0099FF]"
+                      className="min-w-0 flex-1 min-h-[40px] rounded-xl bg-[#0E1117] border border-white/[0.12] px-3 text-sm text-[#F3F5F8] placeholder:text-[#6B7280] tabular-nums disabled:opacity-50 focus:outline-none focus:border-[#0099FF]"
                     />
                     <button
                       type="submit"
-                      disabled={!codeValue.trim() || isApplyingCode}
+                      disabled={isBlocked || !codeValue.trim() || isApplyingCode}
                       className="min-h-[40px] px-3.5 rounded-xl bg-[#0099FF] hover:bg-[#19A5FF] disabled:opacity-45 disabled:cursor-not-allowed text-xs font-semibold text-white shrink-0 transition-colors"
                     >
                       {isApplyingCode ? 'Applying...' : 'Apply'}

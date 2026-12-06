@@ -46,6 +46,19 @@ type CallPhase =
   | 'repeat-disconnecting'
   | 'denied-disconnecting';
 
+type ScreenWakeLockSentinel = {
+  released?: boolean;
+  release: () => Promise<void>;
+  addEventListener?: (type: string, listener: () => void) => void;
+  removeEventListener?: (type: string, listener: () => void) => void;
+};
+
+type NavigatorWithWakeLock = Navigator & {
+  wakeLock?: {
+    request: (type: 'screen') => Promise<ScreenWakeLockSentinel>;
+  };
+};
+
 function formatTimer(totalSec: number): string {
   const safe = Math.max(0, Math.floor(totalSec));
   const mins = Math.floor(safe / 60);
@@ -89,6 +102,9 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   const ringIntervalRef = useRef<number | null>(null);
   const phaseTimeoutRef = useRef<number | null>(null);
   const callTickIntervalRef = useRef<number | null>(null);
+  const callStatusHeartbeatRef = useRef<number | null>(null);
+  const wakeLockRef = useRef<ScreenWakeLockSentinel | null>(null);
+  const activeCallStateRef = useRef<ActiveCallType>(null);
   const isSpeakerOnRef = useRef<boolean>(true);
   const callPhaseRef = useRef<CallPhase>('ringing');
   const activeCallModeRef = useRef<'welcome' | 'custom' | 'repeat' | 'denied'>(
@@ -107,6 +123,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
 
   const displayName = brandProfile.displayName.trim() || 'Messages';
   const hasLogo = Boolean(brandProfile.logoDataUrl);
+  const isBlocked = Boolean(conversation?.blocked);
   const hasMetFourReplies = Boolean(
     conversation?.welcomeSent &&
       conversation?.secondReplySent &&
@@ -120,6 +137,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   );
   const isVideoCallReady =
     !activeCall &&
+    !isBlocked &&
     (hasApprovedCustomCall ||
       (hasMetFourReplies && !conversation?.welcomeCallUsed));
 
@@ -161,10 +179,59 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
     setHasLocalCamera(false);
   }, []);
 
+  useEffect(() => {
+    activeCallStateRef.current = activeCall;
+  }, [activeCall]);
+
+  const releaseScreenWakeLock = useCallback(() => {
+    const sentinel = wakeLockRef.current;
+    wakeLockRef.current = null;
+    if (sentinel) {
+      try {
+        void sentinel.release().catch(() => {});
+      } catch {
+        // Ignore wakeLock release failure
+      }
+    }
+  }, []);
+
+  const acquireScreenWakeLock = useCallback(async () => {
+    if (typeof navigator === 'undefined') return;
+    const nav = navigator as NavigatorWithWakeLock;
+    if (!nav.wakeLock || typeof nav.wakeLock.request !== 'function') return;
+    if (wakeLockRef.current && !wakeLockRef.current.released) return;
+
+    try {
+      const sentinel = await nav.wakeLock.request('screen');
+      if (activeCallStateRef.current === null && activeCallTypeRef.current === null) {
+        try {
+          void sentinel.release().catch(() => {});
+        } catch {
+          // Ignore
+        }
+        return;
+      }
+      wakeLockRef.current = sentinel;
+      const onRelease = () => {
+        if (wakeLockRef.current === sentinel) {
+          wakeLockRef.current = null;
+        }
+      };
+      sentinel.addEventListener?.('release', onRelease);
+    } catch {
+      // Ignore Wake Lock unsupported or visibility/battery-saver restrictions
+    }
+  }, []);
+
   const stopCallResources = useCallback(() => {
     callSessionTokenRef.current += 1;
     prewarmedTokenRef.current = -1;
     setLiveVideoCallPriority(false);
+    releaseScreenWakeLock();
+    if (callStatusHeartbeatRef.current !== null) {
+      window.clearInterval(callStatusHeartbeatRef.current);
+      callStatusHeartbeatRef.current = null;
+    }
     if (videoFrameCleanupRef.current) {
       videoFrameCleanupRef.current();
       videoFrameCleanupRef.current = null;
@@ -191,7 +258,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
     setCameraFacingMode('user');
     setIsSwitchingCamera(false);
     setIsRemoteVideoFrameReady(false);
-  }, [stopLocalCameraStream, stopRingtone]);
+  }, [releaseScreenWakeLock, stopLocalCameraStream, stopRingtone]);
 
   const openLocalCameraStream = useCallback(
     async (
@@ -424,6 +491,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
             ? 'missed'
             : 'cancelled';
 
+        void service.updateCustomerActiveCallStatus({active: false});
         void service
           .logCustomerCall(finishedCallType, durationSec, outcome)
           .finally(() => {
@@ -434,6 +502,8 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
           });
         return;
       }
+
+      void service.updateCustomerActiveCallStatus({active: false});
 
       if (followUp && !followUpSentRef.current && finishedMode !== 'denied') {
         followUpSentRef.current = true;
@@ -746,12 +816,14 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   );
 
   const startVideoCall = useCallback(async () => {
-    if (activeCall) return;
+    if (activeCall || isBlocked) return;
 
     stopCallResources();
     setLiveVideoCallPriority(true);
     followUpSentRef.current = false;
     const token = callSessionTokenRef.current;
+    activeCallTypeRef.current = 'video';
+    void acquireScreenWakeLock();
 
     setIsMuted(false);
     setIsSpeakerOn(true);
@@ -942,10 +1014,12 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   ]);
 
   const startAudioCall = useCallback(async () => {
-    if (activeCall) return;
+    if (activeCall || isBlocked) return;
     stopCallResources();
     followUpSentRef.current = false;
     const token = callSessionTokenRef.current;
+    activeCallTypeRef.current = 'audio';
+    void acquireScreenWakeLock();
 
     const service = getMessagingService();
     const isFourRepliesFromProp = Boolean(
@@ -992,8 +1066,90 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
     stopCallResources,
   ]);
 
+  // Immediately end any active call if admin blocks the customer
+  useEffect(() => {
+    if (!isBlocked || !activeCall) return;
+    activeCallTypeRef.current = null;
+    connectedAtMsRef.current = null;
+    stopCallResources();
+    setActiveCall(null);
+    setCallPhase('ringing');
+    setCallElapsedSec(0);
+    setSwappedView(false);
+    setRemoteVideoUrl('');
+    setIsRemoteVideoFrameReady(false);
+  }, [isBlocked, activeCall, stopCallResources]);
+
+  // Keep phone screen awake during any active audio/video call & re-acquire on visibility return
+  useEffect(() => {
+    if (!activeCall) {
+      releaseScreenWakeLock();
+      return;
+    }
+
+    void acquireScreenWakeLock();
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && activeCallStateRef.current) {
+        void acquireScreenWakeLock();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      releaseScreenWakeLock();
+    };
+  }, [activeCall, acquireScreenWakeLock, releaseScreenWakeLock]);
+
+  // Sync live active call status & elapsed phase heartbeat with server so Admin sees caller & live duration
+  useEffect(() => {
+    if (
+      !activeCall ||
+      (callPhase !== 'ringing' &&
+        callPhase !== 'connecting' &&
+        callPhase !== 'connected')
+    ) {
+      if (callStatusHeartbeatRef.current !== null) {
+        window.clearInterval(callStatusHeartbeatRef.current);
+        callStatusHeartbeatRef.current = null;
+      }
+      return;
+    }
+
+    const service = getMessagingService();
+    const reportStatus = () => {
+      void service.updateCustomerActiveCallStatus({
+        active: true,
+        callType: activeCall,
+        phase: callPhase,
+      });
+    };
+
+    reportStatus();
+    const timer = window.setInterval(reportStatus, 4000);
+    callStatusHeartbeatRef.current = timer;
+
+    const handlePageExit = () => {
+      service.signalCallEndedBeacon();
+    };
+    window.addEventListener('pagehide', handlePageExit);
+    window.addEventListener('beforeunload', handlePageExit);
+
+    return () => {
+      window.clearInterval(timer);
+      if (callStatusHeartbeatRef.current === timer) {
+        callStatusHeartbeatRef.current = null;
+      }
+      window.removeEventListener('pagehide', handlePageExit);
+      window.removeEventListener('beforeunload', handlePageExit);
+    };
+  }, [activeCall, callPhase]);
+
   useEffect(() => {
     return () => {
+      if (activeCallStateRef.current || activeCallTypeRef.current) {
+        getMessagingService().signalCallEndedBeacon();
+      }
       stopCallResources();
     };
   }, [stopCallResources]);
@@ -1111,16 +1267,23 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
 
             <button
               type="button"
+              disabled={isBlocked}
               onClick={() => void startVideoCall()}
               aria-label={
-                isVideoCallReady ? 'Video call available' : 'Video call'
+                isBlocked
+                  ? 'Video call disabled'
+                  : isVideoCallReady
+                    ? 'Video call available'
+                    : 'Video call'
               }
               title={
-                isVideoCallReady
-                  ? 'Video call is now available'
-                  : 'Video call'
+                isBlocked
+                  ? 'Calling is disabled'
+                  : isVideoCallReady
+                    ? 'Video call is now available'
+                    : 'Video call'
               }
-              className={`relative min-h-[44px] min-w-[42px] sm:min-w-[44px] flex items-center justify-center rounded-full active:scale-[0.95] transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/70 ${
+              className={`relative min-h-[44px] min-w-[42px] sm:min-w-[44px] flex items-center justify-center rounded-full active:scale-[0.95] disabled:opacity-40 disabled:pointer-events-none transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/70 ${
                 isVideoCallReady
                   ? 'bg-emerald-500/15 text-emerald-400 hover:text-emerald-300 hover:bg-emerald-500/24 ring-1 ring-emerald-400/40'
                   : 'text-[#E5E7EB] hover:text-white hover:bg-white/[0.08]'
@@ -1143,10 +1306,11 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
 
             <button
               type="button"
+              disabled={isBlocked}
               onClick={() => void startAudioCall()}
-              aria-label="Audio call"
-              title="Audio call"
-              className="min-h-[44px] min-w-[42px] sm:min-w-[44px] flex items-center justify-center rounded-full text-[#E5E7EB] hover:text-white hover:bg-white/[0.08] active:scale-[0.95] transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/70"
+              aria-label={isBlocked ? 'Audio call disabled' : 'Audio call'}
+              title={isBlocked ? 'Calling is disabled' : 'Audio call'}
+              className="min-h-[44px] min-w-[42px] sm:min-w-[44px] flex items-center justify-center rounded-full text-[#E5E7EB] hover:text-white hover:bg-white/[0.08] active:scale-[0.95] disabled:opacity-40 disabled:pointer-events-none transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/70"
             >
               <Phone className="w-[19px] h-[19px] stroke-[1.9]" />
             </button>

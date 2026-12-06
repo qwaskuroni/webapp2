@@ -268,12 +268,17 @@ export default function App() {
             messages={messages}
             isLoading={isLoading}
             isRemoteTyping={isRemoteTyping}
+            isBlocked={Boolean(conversation?.blocked)}
             submittedCode={conversation?.submittedCode}
             codeStatus={conversation?.codeStatus}
             onSubmitCode={submitCode}
           />
 
-          <MessageInput onSend={sendMessage} isSending={isSending} />
+          <MessageInput
+            onSend={sendMessage}
+            isSending={isSending}
+            isBlocked={Boolean(conversation?.blocked)}
+          />
 
           <InstallPromptPopup
             isOpen={

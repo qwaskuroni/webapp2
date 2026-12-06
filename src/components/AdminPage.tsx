@@ -97,6 +97,7 @@ interface AdminPageProps {
 type AdminSection =
   | 'overview'
   | 'inbox'
+  | 'blockedUsers'
   | 'autoReplies'
   | 'welcomeCall'
   | 'videoGallery'
@@ -106,7 +107,7 @@ type AdminSection =
   | 'branding'
   | 'firebase';
 
-type InboxFilter = 'all' | 'unread' | 'codes';
+type InboxFilter = 'all' | 'unread' | 'codes' | 'blocked';
 
 function formatTime(timestamp: number): string {
   try {
@@ -134,6 +135,24 @@ function formatTimerClock(seconds: number): string {
   const mins = Math.floor(safe / 60);
   const secs = safe % 60;
   return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
+function isLiveCallFresh(conv: ConversationSummary, nowMs: number): boolean {
+  if (conv.blocked || !conv.activeCallType) return false;
+  const updatedAt = conv.activeCallUpdatedAt ?? 0;
+  return updatedAt > 0 && nowMs - updatedAt < 25_000;
+}
+
+function formatLiveCallStatus(conv: ConversationSummary, nowMs: number): string {
+  if (conv.activeCallPhase === 'connecting') {
+    return 'Connecting...';
+  }
+  if (conv.activeCallPhase !== 'connected') {
+    return 'Ringing...';
+  }
+  const startedAt = conv.activeCallStartedAt ?? nowMs;
+  const elapsedSec = Math.max(0, Math.floor((nowMs - startedAt) / 1000));
+  return `${formatShortCallDuration(elapsedSec)} (${formatTimerClock(elapsedSec)})`;
 }
 
 function formatFileSize(bytes: number): string {
@@ -202,6 +221,11 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   const [adminRecordingSec, setAdminRecordingSec] = useState(0);
   const [adminVoiceError, setAdminVoiceError] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [togglingBlockSessionId, setTogglingBlockSessionId] = useState<
+    string | null
+  >(null);
+  const [blockActionError, setBlockActionError] = useState<string | null>(null);
+  const [liveCallTickMs, setLiveCallTickMs] = useState<number>(() => Date.now());
   const adminAudioInputRef = useRef<HTMLInputElement | null>(null);
   const adminRecorderRef = useRef<MediaRecorder | null>(null);
   const adminStreamRef = useRef<MediaStream | null>(null);
@@ -754,7 +778,24 @@ export const AdminPage: React.FC<AdminPageProps> = ({
 
   useEffect(() => {
     selectedSessionIdRef.current = selectedSessionId;
+    setBlockActionError(null);
   }, [selectedSessionId]);
+
+  const hasAnyActiveCall = useMemo(
+    () => conversations.some((c) => !c.blocked && Boolean(c.activeCallType)),
+    [conversations],
+  );
+
+  useEffect(() => {
+    if (!hasAnyActiveCall) return;
+    setLiveCallTickMs(Date.now());
+    const timer = window.setInterval(() => {
+      setLiveCallTickMs(Date.now());
+    }, 1000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [hasAnyActiveCall]);
 
   useEffect(() => {
     setCustomCallError(null);
@@ -1191,6 +1232,26 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     await getMessagingService().clearConversation(selectedSessionId);
     setConfirmClear(false);
     setMobileThreadOpen(false);
+  };
+
+  const handleToggleBlockCustomer = async (
+    sessionId: string,
+    nextBlocked: boolean,
+  ) => {
+    if (!sessionId || togglingBlockSessionId) return;
+    setBlockActionError(null);
+    setTogglingBlockSessionId(sessionId);
+    try {
+      await getMessagingService().setConversationBlocked(sessionId, nextBlocked);
+    } catch (err) {
+      setBlockActionError(
+        err instanceof Error
+          ? err.message
+          : 'Failed to update customer block status.',
+      );
+    } finally {
+      setTogglingBlockSessionId(null);
+    }
   };
 
   const handleLogoFileChange = (files: FileList | null) => {
@@ -1817,21 +1878,45 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     }
   };
 
-  const totalUnread = useMemo(
-    () => conversations.reduce((sum, c) => sum + c.unreadByAdmin, 0),
+  const activeConversations = useMemo(
+    () => conversations.filter((c) => !c.blocked),
     [conversations],
   );
 
-  const pendingCodeConvs = useMemo(
-    () => conversations.filter((c) => c.codeStatus === 'pending'),
+  const blockedConversations = useMemo(
+    () =>
+      conversations
+        .filter((c) => Boolean(c.blocked))
+        .sort(
+          (a, b) =>
+            (b.blockedAt ?? b.updatedAt ?? 0) -
+            (a.blockedAt ?? a.updatedAt ?? 0),
+        ),
     [conversations],
+  );
+
+  const liveCallConvs = useMemo(
+    () =>
+      activeConversations.filter((c) => isLiveCallFresh(c, liveCallTickMs)),
+    [activeConversations, liveCallTickMs],
+  );
+
+  const totalUnread = useMemo(
+    () => activeConversations.reduce((sum, c) => sum + c.unreadByAdmin, 0),
+    [activeConversations],
+  );
+
+  const pendingCodeConvs = useMemo(
+    () => activeConversations.filter((c) => c.codeStatus === 'pending'),
+    [activeConversations],
   );
 
   const codeConvsCount = useMemo(
     () =>
-      conversations.filter((c) => c.submittedCode || c.codeStatus !== 'none')
-        .length,
-    [conversations],
+      activeConversations.filter(
+        (c) => c.submittedCode || c.codeStatus !== 'none',
+      ).length,
+    [activeConversations],
   );
 
   const installBreakdown = useMemo(() => {
@@ -1849,7 +1934,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
 
   const filteredConversations = useMemo(() => {
     const q = inboxSearch.trim().toLowerCase();
-    return conversations.filter((conv) => {
+    const sourceList =
+      inboxFilter === 'blocked' ? blockedConversations : activeConversations;
+    return sourceList.filter((conv) => {
       if (inboxFilter === 'unread' && conv.unreadByAdmin <= 0) return false;
       if (
         inboxFilter === 'codes' &&
@@ -1865,7 +1952,12 @@ export const AdminPage: React.FC<AdminPageProps> = ({
         conv.submittedCode.toLowerCase().includes(q)
       );
     });
-  }, [conversations, inboxFilter, inboxSearch]);
+  }, [
+    activeConversations,
+    blockedConversations,
+    inboxFilter,
+    inboxSearch,
+  ]);
 
   const countActiveItems = (cfg: WelcomeConfig) =>
     cfg.messages.filter((m) =>
@@ -2024,12 +2116,24 @@ export const AdminPage: React.FC<AdminPageProps> = ({
       description: 'Live chat, reply & video approval',
       icon: MessageSquare,
       meta:
-        totalUnread > 0
-          ? `${totalUnread} unread`
-          : conversations.length > 0
-            ? `${conversations.length}`
-            : undefined,
-      highlight: totalUnread > 0,
+        liveCallConvs.length > 0
+          ? `${liveCallConvs.length} live call`
+          : totalUnread > 0
+            ? `${totalUnread} unread`
+            : activeConversations.length > 0
+              ? `${activeConversations.length}`
+              : undefined,
+      highlight: liveCallConvs.length > 0 || totalUnread > 0,
+    },
+    {
+      id: 'blockedUsers',
+      label: 'Blocked Customers',
+      description: 'Separate list of blocked visitors',
+      icon: Ban,
+      meta:
+        blockedConversations.length > 0
+          ? `${blockedConversations.length}`
+          : undefined,
     },
     {
       id: 'autoReplies',
@@ -2426,6 +2530,60 @@ export const AdminPage: React.FC<AdminPageProps> = ({
               {/* SECTION 1: OVERVIEW */}
               {activeSection === 'overview' && (
                 <div className="space-y-6">
+                  {/* Live Calls Monitor */}
+                  {liveCallConvs.length > 0 && (
+                    <section
+                      aria-label="Live calls right now"
+                      className="rounded-2xl bg-emerald-500/10 border border-emerald-500/30 overflow-hidden"
+                    >
+                      <div className="px-4 py-3 border-b border-emerald-500/20 flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+                          <h2 className="text-sm font-semibold text-emerald-200 truncate">
+                            Live Calls Active Right Now
+                          </h2>
+                        </div>
+                        <span className="text-xs font-semibold text-emerald-300 tabular-nums shrink-0">
+                          {liveCallConvs.length} active
+                        </span>
+                      </div>
+                      <div className="divide-y divide-emerald-500/15">
+                        {liveCallConvs.map((conv) => (
+                          <div
+                            key={conv.sessionId}
+                            className="px-4 py-3 flex items-center justify-between gap-3"
+                          >
+                            <div className="min-w-0">
+                              <p className="text-sm font-semibold text-[#F3F5F8] truncate">
+                                {conv.customerLabel}
+                              </p>
+                              <p className="mt-0.5 flex items-center gap-1.5 text-xs font-medium text-emerald-300 tabular-nums">
+                                {conv.activeCallType === 'video' ? (
+                                  <Video className="w-3.5 h-3.5 shrink-0" />
+                                ) : (
+                                  <Phone className="w-3.5 h-3.5 shrink-0" />
+                                )}
+                                <span>
+                                  {conv.activeCallType === 'video'
+                                    ? 'Live Video Call'
+                                    : 'Live Voice Call'}{' '}
+                                  · {formatLiveCallStatus(conv, liveCallTickMs)}
+                                </span>
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => openCustomerInInbox(conv.sessionId)}
+                              className="min-h-[38px] px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white whitespace-nowrap shrink-0 transition-colors"
+                            >
+                              Open Chat
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+                  )}
+
                   {/* Status Summary Grid */}
                   <section
                     aria-label="Workspace overview"
@@ -2434,7 +2592,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                     <div className="rounded-2xl bg-[#12151C] border border-white/[0.08] p-4">
                       <p className="text-xs text-[#9CA3AF]">Customers</p>
                       <p className="mt-1.5 text-2xl font-semibold text-[#F3F5F8] tabular-nums">
-                        {conversations.length}
+                        {activeConversations.length}
                       </p>
                     </div>
                     <div className="rounded-2xl bg-[#12151C] border border-white/[0.08] p-4">
@@ -2456,9 +2614,15 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                       </p>
                     </div>
                     <div className="rounded-2xl bg-[#12151C] border border-white/[0.08] p-4">
-                      <p className="text-xs text-[#9CA3AF]">App Installs</p>
-                      <p className="mt-1.5 text-2xl font-semibold text-emerald-400 tabular-nums">
-                        {pwaInstalls.length}
+                      <p className="text-xs text-[#9CA3AF]">Blocked Users</p>
+                      <p
+                        className={`mt-1.5 text-2xl font-semibold tabular-nums ${
+                          blockedConversations.length > 0
+                            ? 'text-rose-400'
+                            : 'text-[#F3F5F8]'
+                        }`}
+                      >
+                        {blockedConversations.length}
                       </p>
                     </div>
                   </section>
@@ -2660,14 +2824,21 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                 <section className="rounded-2xl bg-[#12151C] border border-white/[0.08] overflow-hidden">
                   {/* Inbox Top Filter & Search Bar */}
                   <div className="p-3 sm:p-4 border-b border-white/[0.08] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <div className="flex items-center gap-1 p-1 rounded-xl bg-[#0B0D11] border border-white/[0.07] self-start">
+                    <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[#0B0D11] border border-white/[0.07] self-start">
                       {(
                         [
-                          {id: 'all', label: `All (${conversations.length})`},
+                          {
+                            id: 'all',
+                            label: `All (${activeConversations.length})`,
+                          },
                           {id: 'unread', label: `Unread (${totalUnread})`},
                           {
                             id: 'codes',
                             label: `Codes (${codeConvsCount})`,
+                          },
+                          {
+                            id: 'blocked',
+                            label: `Blocked (${blockedConversations.length})`,
                           },
                         ] as Array<{id: InboxFilter; label: string}>
                       ).map((tab) => (
@@ -2677,7 +2848,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                           onClick={() => setInboxFilter(tab.id)}
                           className={`min-h-[34px] px-3 rounded-lg text-xs font-medium tabular-nums whitespace-nowrap shrink-0 transition-colors ${
                             inboxFilter === tab.id
-                              ? 'bg-[#1D2330] text-[#F3F5F8]'
+                              ? tab.id === 'blocked'
+                                ? 'bg-rose-500/20 text-rose-200'
+                                : 'bg-[#1D2330] text-[#F3F5F8]'
                               : 'text-[#9CA3AF] hover:text-[#F3F5F8]'
                           }`}
                         >
@@ -2713,12 +2886,18 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                       >
                         {filteredConversations.length === 0 ? (
                           <div className="px-4 py-10 text-center text-xs text-[#9CA3AF]">
-                            No conversations match this filter.
+                            {inboxFilter === 'blocked'
+                              ? 'No blocked customers yet.'
+                              : 'No conversations match this filter.'}
                           </div>
                         ) : (
                           filteredConversations.map((conv) => {
                             const isSelected =
                               conv.sessionId === selectedSessionId;
+                            const isLiveNow = isLiveCallFresh(
+                              conv,
+                              liveCallTickMs,
+                            );
                             return (
                               <button
                                 key={conv.sessionId}
@@ -2738,11 +2917,36 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                                     <span className="text-xs font-semibold text-[#F3F5F8] truncate">
                                       {conv.customerLabel}
                                     </span>
+                                    {conv.blocked && (
+                                      <span className="text-[10px] font-semibold uppercase tracking-wide text-rose-400 shrink-0">
+                                        Blocked
+                                      </span>
+                                    )}
                                   </div>
+                                  {isLiveNow && (
+                                    <p className="mt-1 flex items-center gap-1.5 text-[11px] font-semibold text-emerald-400 truncate tabular-nums">
+                                      <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+                                      {conv.activeCallType === 'video' ? (
+                                        <Video className="w-3 h-3 shrink-0" />
+                                      ) : (
+                                        <Phone className="w-3 h-3 shrink-0" />
+                                      )}
+                                      <span className="truncate">
+                                        {conv.activeCallType === 'video'
+                                          ? 'Live Video'
+                                          : 'Live Call'}{' '}
+                                        ·{' '}
+                                        {formatLiveCallStatus(
+                                          conv,
+                                          liveCallTickMs,
+                                        )}
+                                      </span>
+                                    </p>
+                                  )}
                                   <p className="mt-1 text-xs text-[#9CA3AF] truncate">
                                     {conv.lastMessageText || 'Empty'}
                                   </p>
-                                  {conv.lastCallType && (
+                                  {!isLiveNow && conv.lastCallType && (
                                     <p
                                       className={`mt-1 flex items-center gap-1.5 text-[11px] font-medium truncate tabular-nums ${
                                         conv.lastCallOutcome === 'completed'
@@ -2803,7 +3007,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                                   <span className="text-[11px] text-[#9CA3AF] tabular-nums">
                                     {formatTime(conv.updatedAt)}
                                   </span>
-                                  {conv.unreadByAdmin > 0 && (
+                                  {conv.unreadByAdmin > 0 && !conv.blocked && (
                                     <span className="text-[11px] font-semibold text-[#38BDF8] tabular-nums">
                                       {conv.unreadByAdmin} new
                                     </span>
@@ -2824,7 +3028,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                         {selectedConv ? (
                           <>
                             {/* Thread Header */}
-                            <div className="px-4 py-3 border-b border-white/[0.08] bg-[#101319] flex items-center justify-between gap-3">
+                            <div className="px-4 py-3 border-b border-white/[0.08] bg-[#101319] flex flex-wrap items-center justify-between gap-2.5">
                               <div className="flex items-center gap-2.5 min-w-0">
                                 <button
                                   type="button"
@@ -2835,9 +3039,16 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                                   <ArrowLeft className="w-4 h-4" />
                                 </button>
                                 <div className="min-w-0">
-                                  <p className="text-sm font-semibold text-[#F3F5F8] truncate">
-                                    {selectedConv.customerLabel}
-                                  </p>
+                                  <div className="flex items-center gap-2">
+                                    <p className="text-sm font-semibold text-[#F3F5F8] truncate">
+                                      {selectedConv.customerLabel}
+                                    </p>
+                                    {selectedConv.blocked && (
+                                      <span className="text-[11px] font-semibold text-rose-400 shrink-0">
+                                        Blocked
+                                      </span>
+                                    )}
+                                  </div>
                                   <p className="text-[11px] text-[#9CA3AF] tabular-nums truncate">
                                     {selectedConv.messageCount} messages ·
                                     Updated {formatTime(selectedConv.updatedAt)}
@@ -2859,24 +3070,125 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                                 </div>
                               </div>
 
-                              <button
-                                type="button"
-                                onClick={() => void handleClearSelected()}
-                                onBlur={() => setConfirmClear(false)}
-                                className={`min-h-[38px] px-3 rounded-xl text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-                                  confirmClear
-                                    ? 'bg-rose-600 text-white hover:bg-rose-500'
-                                    : 'bg-white/[0.06] text-[#D1D5DB] hover:bg-white/[0.1]'
-                                }`}
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                                <span>
-                                  {confirmClear
-                                    ? 'Confirm Delete'
-                                    : 'Delete Chat'}
-                                </span>
-                              </button>
+                              <div className="flex items-center gap-2 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={
+                                    togglingBlockSessionId ===
+                                    selectedConv.sessionId
+                                  }
+                                  onClick={() =>
+                                    void handleToggleBlockCustomer(
+                                      selectedConv.sessionId,
+                                      !selectedConv.blocked,
+                                    )
+                                  }
+                                  className={`min-h-[38px] px-3 rounded-xl text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 ${
+                                    selectedConv.blocked
+                                      ? 'bg-emerald-600/20 text-emerald-300 hover:bg-emerald-600/30 border border-emerald-500/30'
+                                      : 'bg-rose-500/12 text-rose-300 hover:bg-rose-500/22 border border-rose-500/25'
+                                  }`}
+                                >
+                                  <Ban className="w-3.5 h-3.5" />
+                                  <span>
+                                    {togglingBlockSessionId ===
+                                    selectedConv.sessionId
+                                      ? 'Updating...'
+                                      : selectedConv.blocked
+                                        ? 'Unblock'
+                                        : 'Block'}
+                                  </span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => void handleClearSelected()}
+                                  onBlur={() => setConfirmClear(false)}
+                                  className={`min-h-[38px] px-3 rounded-xl text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                                    confirmClear
+                                      ? 'bg-rose-600 text-white hover:bg-rose-500'
+                                      : 'bg-white/[0.06] text-[#D1D5DB] hover:bg-white/[0.1]'
+                                  }`}
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                  <span>
+                                    {confirmClear
+                                      ? 'Confirm Delete'
+                                      : 'Delete Chat'}
+                                  </span>
+                                </button>
+                              </div>
                             </div>
+
+                            {blockActionError && (
+                              <div className="px-4 py-2 border-b border-rose-500/25 bg-rose-500/12 text-xs text-rose-200 flex items-center justify-between gap-2">
+                                <span className="truncate">
+                                  {blockActionError}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setBlockActionError(null)}
+                                  aria-label="Dismiss error"
+                                  className="text-rose-200 hover:text-white shrink-0"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            )}
+
+                            {/* Live Call Running Status Banner inside Selected Thread */}
+                            {isLiveCallFresh(selectedConv, liveCallTickMs) && (
+                              <div className="px-4 py-2.5 border-b border-emerald-500/25 bg-emerald-500/12 flex items-center justify-between gap-3">
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+                                  {selectedConv.activeCallType === 'video' ? (
+                                    <Video className="w-4 h-4 text-emerald-300 shrink-0" />
+                                  ) : (
+                                    <Phone className="w-4 h-4 text-emerald-300 shrink-0" />
+                                  )}
+                                  <span className="text-xs font-semibold text-emerald-200 truncate">
+                                    {selectedConv.activeCallType === 'video'
+                                      ? 'Customer is on Live Video Call'
+                                      : 'Customer is on Live Voice Call'}
+                                  </span>
+                                </div>
+                                <span className="text-xs font-semibold text-emerald-300 tabular-nums shrink-0">
+                                  {formatLiveCallStatus(
+                                    selectedConv,
+                                    liveCallTickMs,
+                                  )}
+                                </span>
+                              </div>
+                            )}
+
+                            {/* Blocked Customer Notice inside Thread */}
+                            {selectedConv.blocked && (
+                              <div className="px-4 py-2.5 border-b border-rose-500/25 bg-rose-500/10 flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <Ban className="w-4 h-4 text-rose-400 shrink-0" />
+                                  <span className="text-xs font-medium text-rose-200">
+                                    Blocked · Customer cannot send messages or
+                                    start calls.
+                                  </span>
+                                </div>
+                                <button
+                                  type="button"
+                                  disabled={
+                                    togglingBlockSessionId ===
+                                    selectedConv.sessionId
+                                  }
+                                  onClick={() =>
+                                    void handleToggleBlockCustomer(
+                                      selectedConv.sessionId,
+                                      false,
+                                    )
+                                  }
+                                  className="min-h-[30px] px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-[11px] font-semibold text-white whitespace-nowrap shrink-0 transition-colors"
+                                >
+                                  Unblock Customer
+                                </button>
+                              </div>
+                            )}
 
                             {/* Custom Video & Call Permission Control (Available for ANY customer) */}
                             <div className="border-b border-white/[0.08] bg-[#141821]">
@@ -3421,6 +3733,112 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                           </div>
                         )}
                       </div>
+                    </div>
+                  )}
+                </section>
+              )}
+
+              {/* SECTION 2B: DEDICATED BLOCKED CUSTOMERS LIST */}
+              {activeSection === 'blockedUsers' && (
+                <section className="rounded-2xl bg-[#12151C] border border-white/[0.08] overflow-hidden">
+                  <div className="px-4 py-3.5 border-b border-white/[0.08] flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="w-8 h-8 rounded-xl bg-rose-500/15 border border-rose-500/25 flex items-center justify-center text-rose-400 shrink-0">
+                        <Ban className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <h2 className="text-sm font-semibold text-[#F3F5F8]">
+                          Blocked Customers
+                        </h2>
+                        <p className="mt-0.5 text-xs text-[#9CA3AF]">
+                          Blocked visitors are kept separately here and cannot
+                          send messages or start calls.
+                        </p>
+                      </div>
+                    </div>
+                    <span className="text-sm font-semibold text-rose-400 tabular-nums shrink-0">
+                      {blockedConversations.length}
+                    </span>
+                  </div>
+
+                  {blockActionError && (
+                    <div className="px-4 py-2.5 border-b border-rose-500/25 bg-rose-500/12 text-xs text-rose-200 flex items-center justify-between gap-2">
+                      <span>{blockActionError}</span>
+                      <button
+                        type="button"
+                        onClick={() => setBlockActionError(null)}
+                        aria-label="Dismiss error"
+                        className="text-rose-200 hover:text-white"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
+
+                  {blockedConversations.length === 0 ? (
+                    <div className="px-4 py-12 text-center space-y-2">
+                      <p className="text-sm font-medium text-[#E5E7EB]">
+                        No blocked customers
+                      </p>
+                      <p className="text-xs text-[#9CA3AF]">
+                        Open any customer chat in Customer Inbox and tap Block
+                        to move them into this list.
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-white/[0.06]">
+                      {blockedConversations.map((conv) => {
+                        const isUpdating =
+                          togglingBlockSessionId === conv.sessionId;
+                        return (
+                          <div
+                            key={conv.sessionId}
+                            className="px-4 py-3.5 flex flex-wrap items-center justify-between gap-3"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2">
+                                <p className="text-sm font-semibold text-[#F3F5F8] truncate">
+                                  {conv.customerLabel}
+                                </p>
+                                <span className="text-[11px] font-medium text-rose-400 shrink-0">
+                                  Blocked
+                                  {conv.blockedAt
+                                    ? ` · ${formatTime(conv.blockedAt)}`
+                                    : ''}
+                                </span>
+                              </div>
+                              <p className="mt-1 text-xs text-[#9CA3AF] truncate">
+                                {conv.lastMessageText || 'No recent messages'}
+                              </p>
+                            </div>
+
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openCustomerInInbox(conv.sessionId)
+                                }
+                                className="min-h-[38px] px-3 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-xs font-medium text-[#E5E7EB] whitespace-nowrap transition-colors"
+                              >
+                                View Chat
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isUpdating}
+                                onClick={() =>
+                                  void handleToggleBlockCustomer(
+                                    conv.sessionId,
+                                    false,
+                                  )
+                                }
+                                className="min-h-[38px] px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-xs font-semibold text-white whitespace-nowrap transition-colors"
+                              >
+                                {isUpdating ? 'Unblocking...' : 'Unblock'}
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                 </section>

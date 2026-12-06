@@ -8,6 +8,7 @@ interface MessageListProps {
   messages: ChatMessage[];
   isLoading: boolean;
   isRemoteTyping?: boolean;
+  isBlocked?: boolean;
   submittedCode?: string;
   codeStatus?: CodeApplicationStatus;
   onSubmitCode?: (code: string) => Promise<void>;
@@ -47,6 +48,7 @@ export const MessageList: React.FC<MessageListProps> = ({
   messages,
   isLoading,
   isRemoteTyping = false,
+  isBlocked = false,
   submittedCode,
   codeStatus,
   onSubmitCode,
@@ -98,6 +100,7 @@ export const MessageList: React.FC<MessageListProps> = ({
         <MessageBubble
           key={msg.id}
           message={msg}
+          isBlocked={isBlocked}
           submittedCode={submittedCode}
           codeStatus={codeStatus}
           onSubmitCode={onSubmitCode}

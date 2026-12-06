@@ -397,6 +397,7 @@ export async function clearCustomerLocalHistory(
     window.localStorage.removeItem(`chat_outbox_${sessionId}`);
     window.localStorage.removeItem(`chat_pending_replies_v1_${sessionId}`);
     window.localStorage.removeItem(`chat_pending_stage_v1_${sessionId}`);
+    window.localStorage.removeItem(`chat_pending_evals_v1_${sessionId}`);
     window.localStorage.removeItem(`chat_welcome_call_used_v1_${sessionId}`);
   } catch {
     // Ignore storage removal errors

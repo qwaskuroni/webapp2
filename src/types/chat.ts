@@ -107,6 +107,12 @@ export interface ConversationSummary {
   lastSender: 'customer' | 'remote' | 'welcome';
   messageCount: number;
   unreadByAdmin: number;
+  blocked?: boolean;
+  blockedAt?: number;
+  activeCallType?: CallLogType;
+  activeCallPhase?: 'ringing' | 'connecting' | 'connected';
+  activeCallStartedAt?: number;
+  activeCallUpdatedAt?: number;
   welcomeSent: boolean;
   secondReplySent: boolean;
   thirdReplySent: boolean;
@@ -319,6 +325,13 @@ export interface MessagingService {
     },
   ): Promise<void>;
   markConversationRead(sessionId: string): Promise<void>;
+  setConversationBlocked(sessionId: string, blocked: boolean): Promise<void>;
+  updateCustomerActiveCallStatus(input: {
+    active: boolean;
+    callType?: CallLogType;
+    phase?: 'ringing' | 'connecting' | 'connected';
+  }): Promise<void>;
+  signalCallEndedBeacon(): void;
   clearConversation(sessionId: string): Promise<void>;
   purgeExpiredConversationsAllServers(options?: {
     force?: boolean;

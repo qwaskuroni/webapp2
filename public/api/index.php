@@ -415,6 +415,7 @@ function createInitialConversation(string $sessionId): array
             'lastSender' => 'customer',
             'messageCount' => 0,
             'unreadByAdmin' => 0,
+            'blocked' => false,
             'welcomeSent' => false,
             'secondReplySent' => false,
             'thirdReplySent' => false,
@@ -433,6 +434,26 @@ function createInitialConversation(string $sessionId): array
         ],
         'messages' => [],
     ];
+}
+
+function clearActiveCallFields(array &$summary): void
+{
+    unset(
+        $summary['activeCallType'],
+        $summary['activeCallPhase'],
+        $summary['activeCallStartedAt'],
+        $summary['activeCallUpdatedAt']
+    );
+}
+
+function sanitizeSummaryForRead(array $summary, ?int $now = null): array
+{
+    $refNow = $now ?? nowMs();
+    $updatedAt = isset($summary['activeCallUpdatedAt']) ? (int) $summary['activeCallUpdatedAt'] : 0;
+    if (!empty($summary['blocked']) || empty($summary['activeCallType']) || ($refNow - $updatedAt) > 20000) {
+        clearActiveCallFields($summary);
+    }
+    return $summary;
 }
 
 function convFilePath(string $sessionId): string
@@ -1947,6 +1968,13 @@ if (preg_match('#^/conversations/([a-zA-Z0-9_-]+)/messages$#', $route, $m) && $m
         $body
     ) {
         $conv = loadConversation($sessionId) ?? createInitialConversation($sessionId);
+        if (!empty($conv['summary']['blocked'])) {
+            return [
+                'errorStatus' => 403,
+                'error' => 'You have been blocked from sending messages.',
+                'blocked' => true,
+            ];
+        }
         foreach ($conv['messages'] as $existingMsg) {
             if (($existingMsg['id'] ?? '') === $msg['id']) {
                 if ($stageField !== '' && in_array($stageField, $allowedStageFields, true)) {
@@ -1975,6 +2003,13 @@ if (preg_match('#^/conversations/([a-zA-Z0-9_-]+)/messages$#', $route, $m) && $m
         writeJsonFile(convFilePath($sessionId), $conv);
         return ['conversation' => $conv['summary'], 'message' => $msg];
     });
+
+    if (!empty($updatedConv['errorStatus'])) {
+        sendJson((int) $updatedConv['errorStatus'], [
+            'error' => (string) $updatedConv['error'],
+            'blocked' => !empty($updatedConv['blocked']),
+        ]);
+    }
 
     sendJson(200, [
         'ok' => true,
@@ -2031,6 +2066,15 @@ if (preg_match('#^/conversations/([a-zA-Z0-9_-]+)/calls$#', $route, $m) && $meth
 
     $updated = withFileLock('conv_' . $sessionId, function () use ($sessionId, $callType, $durationSec, $outcome, $summaryText, $msgId) {
         $conv = loadConversation($sessionId) ?? createInitialConversation($sessionId);
+        if (!empty($conv['summary']['blocked'])) {
+            clearActiveCallFields($conv['summary']);
+            writeJsonFile(convFilePath($sessionId), $conv);
+            return [
+                'errorStatus' => 403,
+                'error' => 'You have been blocked from making calls.',
+                'blocked' => true,
+            ];
+        }
         $now = nowMs();
         $conv['messages'][] = [
             'id' => $msgId,
@@ -2043,6 +2087,7 @@ if (preg_match('#^/conversations/([a-zA-Z0-9_-]+)/calls$#', $route, $m) && $meth
             'callDurationSec' => $durationSec,
             'callOutcome' => $outcome,
         ];
+        clearActiveCallFields($conv['summary']);
         $conv['summary']['lastMessageText'] = mb_substr($summaryText, 0, 500);
         $conv['summary']['lastSender'] = 'customer';
         $conv['summary']['messageCount'] = count($conv['messages']);
@@ -2053,10 +2098,89 @@ if (preg_match('#^/conversations/([a-zA-Z0-9_-]+)/calls$#', $route, $m) && $meth
         $conv['summary']['lastCallAt'] = $now;
         $conv['summary']['updatedAt'] = $now;
         writeJsonFile(convFilePath($sessionId), $conv);
-        return $conv['summary'];
+        return ['conversation' => $conv['summary']];
     });
 
-    sendJson(200, ['ok' => true, 'conversation' => $updated]);
+    if (!empty($updated['errorStatus'])) {
+        sendJson((int) $updated['errorStatus'], [
+            'error' => (string) $updated['error'],
+            'blocked' => !empty($updated['blocked']),
+        ]);
+    }
+
+    sendJson(200, ['ok' => true, 'conversation' => $updated['conversation']]);
+}
+
+if (preg_match('#^/conversations/([a-zA-Z0-9_-]+)/call-status$#', $route, $m) && $method === 'POST') {
+    $sessionId = $m[1];
+    if (!isValidSessionId($sessionId)) {
+        sendJson(400, ['error' => 'Invalid session ID.']);
+    }
+    $body = readJsonBody();
+    $active = !empty($body['active']);
+    $callType = ($body['callType'] ?? 'video') === 'audio' ? 'audio' : 'video';
+    $phase = in_array($body['phase'] ?? '', ['ringing', 'connecting', 'connected'], true)
+        ? (string) $body['phase']
+        : 'ringing';
+
+    $updated = withFileLock('conv_' . $sessionId, function () use ($sessionId, $active, $callType, $phase) {
+        $existing = loadConversation($sessionId);
+        if (!$active && !$existing) {
+            return ['conversation' => null];
+        }
+        $conv = $existing ?? createInitialConversation($sessionId);
+        $now = nowMs();
+
+        if ($active) {
+            if (!empty($conv['summary']['blocked'])) {
+                clearActiveCallFields($conv['summary']);
+                writeJsonFile(convFilePath($sessionId), $conv);
+                return [
+                    'errorStatus' => 403,
+                    'error' => 'You have been blocked from making calls.',
+                    'blocked' => true,
+                ];
+            }
+
+            $wasAlreadyActive = !empty($conv['summary']['activeCallType']);
+            $transitionedToConnected = $phase === 'connected' && ($conv['summary']['activeCallPhase'] ?? '') !== 'connected';
+            $callTypeChanged = $wasAlreadyActive && ($conv['summary']['activeCallType'] ?? '') !== $callType;
+
+            if (
+                !$wasAlreadyActive ||
+                $callTypeChanged ||
+                $transitionedToConnected ||
+                !isset($conv['summary']['activeCallStartedAt'])
+            ) {
+                $conv['summary']['activeCallStartedAt'] = $now;
+            }
+
+            $conv['summary']['activeCallType'] = $callType;
+            $conv['summary']['activeCallPhase'] = $phase;
+            $conv['summary']['activeCallUpdatedAt'] = $now;
+            if (!$wasAlreadyActive) {
+                $conv['summary']['updatedAt'] = $now;
+            }
+            writeJsonFile(convFilePath($sessionId), $conv);
+        } else {
+            $hadActive = !empty($conv['summary']['activeCallType']);
+            clearActiveCallFields($conv['summary']);
+            if ($hadActive) {
+                writeJsonFile(convFilePath($sessionId), $conv);
+            }
+        }
+
+        return ['conversation' => $conv['summary']];
+    });
+
+    if (!empty($updated['errorStatus'])) {
+        sendJson((int) $updated['errorStatus'], [
+            'error' => (string) $updated['error'],
+            'blocked' => !empty($updated['blocked']),
+        ]);
+    }
+
+    sendJson(200, ['ok' => true, 'conversation' => $updated['conversation']]);
 }
 
 if (preg_match('#^/conversations/([a-zA-Z0-9_-]+)/code$#', $route, $m) && $method === 'POST') {
@@ -2072,6 +2196,13 @@ if (preg_match('#^/conversations/([a-zA-Z0-9_-]+)/code$#', $route, $m) && $metho
 
     $updated = withFileLock('conv_' . $sessionId, function () use ($sessionId, $code) {
         $conv = loadConversation($sessionId) ?? createInitialConversation($sessionId);
+        if (!empty($conv['summary']['blocked'])) {
+            return [
+                'errorStatus' => 403,
+                'error' => 'You have been blocked from sending messages.',
+                'blocked' => true,
+            ];
+        }
         $now = nowMs();
         $conv['summary']['submittedCode'] = $code;
         $conv['summary']['codeStatus'] = 'pending';
@@ -2081,10 +2212,17 @@ if (preg_match('#^/conversations/([a-zA-Z0-9_-]+)/code$#', $route, $m) && $metho
         $conv['summary']['unreadByAdmin'] = ((int) ($conv['summary']['unreadByAdmin'] ?? 0)) + 1;
         $conv['summary']['updatedAt'] = $now;
         writeJsonFile(convFilePath($sessionId), $conv);
-        return $conv['summary'];
+        return ['conversation' => $conv['summary']];
     });
 
-    sendJson(200, ['ok' => true, 'conversation' => $updated]);
+    if (!empty($updated['errorStatus'])) {
+        sendJson((int) $updated['errorStatus'], [
+            'error' => (string) $updated['error'],
+            'blocked' => !empty($updated['blocked']),
+        ]);
+    }
+
+    sendJson(200, ['ok' => true, 'conversation' => $updated['conversation']]);
 }
 
 if (preg_match('#^/conversations/([a-zA-Z0-9_-]+)/stage$#', $route, $m) && $method === 'POST') {
@@ -2126,16 +2264,17 @@ if (preg_match('#^/conversations/([a-zA-Z0-9_-]+)/stage$#', $route, $m) && $meth
 // 9. Admin conversations & replies
 if ($method === 'GET' && $route === '/admin/conversations') {
     requireAdmin();
+    $now = nowMs();
     $files = glob(CONV_DIR . '/*.json') ?: [];
     $list = [];
     foreach ($files as $file) {
         $data = readJsonFile($file, null);
         if (is_array($data) && is_array($data['summary'] ?? null)) {
-            $list[] = $data['summary'];
+            $list[] = sanitizeSummaryForRead($data['summary'], $now);
         }
     }
     usort($list, static fn($a, $b) => ((int) ($b['updatedAt'] ?? 0)) <=> ((int) ($a['updatedAt'] ?? 0)));
-    sendJson(200, ['conversations' => $list]);
+    sendJson(200, ['conversations' => $list, 'serverNow' => $now]);
 }
 
 if (preg_match('#^/admin/conversations/([a-zA-Z0-9_-]+)$#', $route, $m)) {
@@ -2146,13 +2285,15 @@ if (preg_match('#^/admin/conversations/([a-zA-Z0-9_-]+)$#', $route, $m)) {
 
     if ($method === 'GET') {
         requireAdmin();
+        $now = nowMs();
         $conv = loadConversation($sessionId);
         if (!$conv) {
-            sendJson(200, ['conversation' => null, 'messages' => []]);
+            sendJson(200, ['conversation' => null, 'messages' => [], 'serverNow' => $now]);
         }
         sendJson(200, [
-            'conversation' => $conv['summary'],
+            'conversation' => sanitizeSummaryForRead($conv['summary'], $now),
             'messages' => $conv['messages'],
+            'serverNow' => $now,
         ]);
     }
 
@@ -2270,6 +2411,34 @@ if (preg_match('#^/admin/conversations/([a-zA-Z0-9_-]+)/read$#', $route, $m) && 
         }
     });
     sendJson(200, ['ok' => true]);
+}
+
+if (preg_match('#^/admin/conversations/([a-zA-Z0-9_-]+)/block$#', $route, $m) && $method === 'POST') {
+    requireAdmin();
+    $sessionId = $m[1];
+    if (!isValidSessionId($sessionId)) {
+        sendJson(400, ['error' => 'Invalid session ID.']);
+    }
+    $body = readJsonBody();
+    $blocked = !empty($body['blocked']);
+
+    $updated = withFileLock('conv_' . $sessionId, function () use ($sessionId, $blocked) {
+        $conv = loadConversation($sessionId) ?? createInitialConversation($sessionId);
+        $now = nowMs();
+        $conv['summary']['blocked'] = $blocked;
+        if ($blocked) {
+            $conv['summary']['blockedAt'] = $now;
+            $conv['summary']['unreadByAdmin'] = 0;
+            clearActiveCallFields($conv['summary']);
+        } else {
+            unset($conv['summary']['blockedAt']);
+        }
+        $conv['summary']['updatedAt'] = $now;
+        writeJsonFile(convFilePath($sessionId), $conv);
+        return $conv['summary'];
+    });
+
+    sendJson(200, ['ok' => true, 'conversation' => $updated]);
 }
 
 if (preg_match('#^/admin/conversations/([a-zA-Z0-9_-]+)/custom-call$#', $route, $m) && $method === 'POST') {

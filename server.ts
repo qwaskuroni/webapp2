@@ -272,6 +272,12 @@ interface ConversationSummary {
   lastSender: 'customer' | 'remote' | 'welcome';
   messageCount: number;
   unreadByAdmin: number;
+  blocked?: boolean;
+  blockedAt?: number;
+  activeCallType?: 'video' | 'audio';
+  activeCallPhase?: 'ringing' | 'connecting' | 'connected';
+  activeCallStartedAt?: number;
+  activeCallUpdatedAt?: number;
   welcomeSent: boolean;
   secondReplySent: boolean;
   thirdReplySent: boolean;
@@ -337,6 +343,7 @@ function createInitialConversation(sessionId: string): StoredConversation {
       lastSender: 'customer',
       messageCount: 0,
       unreadByAdmin: 0,
+      blocked: false,
       welcomeSent: false,
       secondReplySent: false,
       thirdReplySent: false,
@@ -355,6 +362,25 @@ function createInitialConversation(sessionId: string): StoredConversation {
     },
     messages: [],
   };
+}
+
+function clearActiveCallFields(summary: ConversationSummary): void {
+  delete summary.activeCallType;
+  delete summary.activeCallPhase;
+  delete summary.activeCallStartedAt;
+  delete summary.activeCallUpdatedAt;
+}
+
+function sanitizeSummaryForRead(
+  summary: ConversationSummary,
+  now: number = Date.now(),
+): ConversationSummary {
+  const copy: ConversationSummary = {...summary};
+  const updatedAt = typeof copy.activeCallUpdatedAt === 'number' ? copy.activeCallUpdatedAt : 0;
+  if (copy.blocked || !copy.activeCallType || now - updatedAt > 20_000) {
+    clearActiveCallFields(copy);
+  }
+  return copy;
 }
 
 function convPath(sessionId: string): string {
@@ -1921,6 +1947,14 @@ async function startServer(): Promise<void> {
         (await readJsonFile<StoredConversation | null>(convPath(sessionId), null)) ??
         createInitialConversation(sessionId);
 
+      if (conv.summary.blocked) {
+        return {
+          errorStatus: 403,
+          error: 'You have been blocked from sending messages.',
+          blocked: true,
+        };
+      }
+
       const existing = conv.messages.find((m) => m.id === msg.id);
       if (existing) {
         if (stageField && allowedStageFields.has(stageField)) {
@@ -1948,6 +1982,14 @@ async function startServer(): Promise<void> {
       await writeJsonFile(convPath(sessionId), conv);
       return {conversation: conv.summary, message: msg};
     });
+
+    if ('errorStatus' in result && result.errorStatus) {
+      res.status(result.errorStatus).json({
+        error: result.error,
+        blocked: Boolean(result.blocked),
+      });
+      return;
+    }
 
     res.json({ok: true, ...result});
   });
@@ -2003,10 +2045,19 @@ async function startServer(): Promise<void> {
     const summaryText = formatCallSummaryText(callType, durationSec, outcome);
     const msgId = `call_${crypto.randomBytes(8).toString('hex')}`;
 
-    const summary = await withLock(`conv_${sessionId}`, async () => {
+    const result = await withLock(`conv_${sessionId}`, async () => {
       const conv =
         (await readJsonFile<StoredConversation | null>(convPath(sessionId), null)) ??
         createInitialConversation(sessionId);
+      if (conv.summary.blocked) {
+        clearActiveCallFields(conv.summary);
+        await writeJsonFile(convPath(sessionId), conv);
+        return {
+          errorStatus: 403,
+          error: 'You have been blocked from making calls.',
+          blocked: true,
+        };
+      }
       const now = Date.now();
       conv.messages.push({
         id: msgId,
@@ -2019,6 +2070,7 @@ async function startServer(): Promise<void> {
         callDurationSec: durationSec,
         callOutcome: outcome,
       });
+      clearActiveCallFields(conv.summary);
       conv.summary.lastMessageText = summaryText.slice(0, 500);
       conv.summary.lastSender = 'customer';
       conv.summary.messageCount = conv.messages.length;
@@ -2029,10 +2081,98 @@ async function startServer(): Promise<void> {
       conv.summary.lastCallAt = now;
       conv.summary.updatedAt = now;
       await writeJsonFile(convPath(sessionId), conv);
-      return conv.summary;
+      return {conversation: conv.summary};
     });
 
-    res.json({ok: true, conversation: summary});
+    if ('errorStatus' in result && result.errorStatus) {
+      res.status(result.errorStatus).json({
+        error: result.error,
+        blocked: Boolean(result.blocked),
+      });
+      return;
+    }
+
+    res.json({ok: true, conversation: result.conversation});
+  });
+
+  app.post('/api/conversations/:sessionId/call-status', async (req, res) => {
+    const sessionId = sanitizeStr(req.params.sessionId, 64);
+    if (!isValidSessionId(sessionId)) {
+      res.status(400).json({error: 'Invalid session ID.'});
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const active = Boolean(body.active);
+    const callType = body.callType === 'audio' ? 'audio' : 'video';
+    const phase =
+      body.phase === 'connecting' || body.phase === 'connected'
+        ? body.phase
+        : 'ringing';
+
+    const result = await withLock(`conv_${sessionId}`, async () => {
+      const existing = await readJsonFile<StoredConversation | null>(
+        convPath(sessionId),
+        null,
+      );
+      if (!active && !existing) {
+        return {conversation: null};
+      }
+      const conv = existing ?? createInitialConversation(sessionId);
+      const now = Date.now();
+
+      if (active) {
+        if (conv.summary.blocked) {
+          clearActiveCallFields(conv.summary);
+          await writeJsonFile(convPath(sessionId), conv);
+          return {
+            errorStatus: 403,
+            error: 'You have been blocked from making calls.',
+            blocked: true,
+          };
+        }
+
+        const wasAlreadyActive = Boolean(conv.summary.activeCallType);
+        const transitionedToConnected =
+          phase === 'connected' && conv.summary.activeCallPhase !== 'connected';
+        const callTypeChanged =
+          wasAlreadyActive && conv.summary.activeCallType !== callType;
+
+        if (
+          !wasAlreadyActive ||
+          callTypeChanged ||
+          transitionedToConnected ||
+          typeof conv.summary.activeCallStartedAt !== 'number'
+        ) {
+          conv.summary.activeCallStartedAt = now;
+        }
+
+        conv.summary.activeCallType = callType;
+        conv.summary.activeCallPhase = phase;
+        conv.summary.activeCallUpdatedAt = now;
+        if (!wasAlreadyActive) {
+          conv.summary.updatedAt = now;
+        }
+        await writeJsonFile(convPath(sessionId), conv);
+      } else {
+        const hadActive = Boolean(conv.summary.activeCallType);
+        clearActiveCallFields(conv.summary);
+        if (hadActive) {
+          await writeJsonFile(convPath(sessionId), conv);
+        }
+      }
+
+      return {conversation: conv.summary};
+    });
+
+    if ('errorStatus' in result && result.errorStatus) {
+      res.status(result.errorStatus).json({
+        error: result.error,
+        blocked: Boolean(result.blocked),
+      });
+      return;
+    }
+
+    res.json({ok: true, conversation: result.conversation});
   });
 
   app.post('/api/conversations/:sessionId/code', async (req, res) => {
@@ -2048,10 +2188,17 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const summary = await withLock(`conv_${sessionId}`, async () => {
+    const result = await withLock(`conv_${sessionId}`, async () => {
       const conv =
         (await readJsonFile<StoredConversation | null>(convPath(sessionId), null)) ??
         createInitialConversation(sessionId);
+      if (conv.summary.blocked) {
+        return {
+          errorStatus: 403,
+          error: 'You have been blocked from sending messages.',
+          blocked: true,
+        };
+      }
       const now = Date.now();
       conv.summary.submittedCode = code;
       conv.summary.codeStatus = 'pending';
@@ -2061,10 +2208,18 @@ async function startServer(): Promise<void> {
       conv.summary.unreadByAdmin = (conv.summary.unreadByAdmin || 0) + 1;
       conv.summary.updatedAt = now;
       await writeJsonFile(convPath(sessionId), conv);
-      return conv.summary;
+      return {conversation: conv.summary};
     });
 
-    res.json({ok: true, conversation: summary});
+    if ('errorStatus' in result && result.errorStatus) {
+      res.status(result.errorStatus).json({
+        error: result.error,
+        blocked: Boolean(result.blocked),
+      });
+      return;
+    }
+
+    res.json({ok: true, conversation: result.conversation});
   });
 
   app.post('/api/conversations/:sessionId/stage', async (req, res) => {
@@ -2111,6 +2266,7 @@ async function startServer(): Promise<void> {
   // 9. Admin conversations & replies
   app.get('/api/admin/conversations', async (req, res) => {
     if (!(await requireAdmin(req, res))) return;
+    const now = Date.now();
     const entries = await fs.readdir(CONV_DIR).catch(() => []);
     const list: ConversationSummary[] = [];
     for (const name of entries) {
@@ -2119,10 +2275,10 @@ async function startServer(): Promise<void> {
         path.join(CONV_DIR, name),
         null,
       );
-      if (d?.summary) list.push(d.summary);
+      if (d?.summary) list.push(sanitizeSummaryForRead(d.summary, now));
     }
     list.sort((a, b) => Number(b.updatedAt || 0) - Number(a.updatedAt || 0));
-    res.json({conversations: list});
+    res.json({conversations: list, serverNow: now});
   });
 
   app.get('/api/admin/conversations/:sessionId', async (req, res) => {
@@ -2132,15 +2288,20 @@ async function startServer(): Promise<void> {
       res.status(400).json({error: 'Invalid session ID.'});
       return;
     }
+    const now = Date.now();
     const conv = await readJsonFile<StoredConversation | null>(
       convPath(sessionId),
       null,
     );
     if (!conv) {
-      res.json({conversation: null, messages: []});
+      res.json({conversation: null, messages: [], serverNow: now});
       return;
     }
-    res.json({conversation: conv.summary, messages: conv.messages || []});
+    res.json({
+      conversation: sanitizeSummaryForRead(conv.summary, now),
+      messages: conv.messages || [],
+      serverNow: now,
+    });
   });
 
   app.delete('/api/admin/conversations/:sessionId', async (req, res) => {
@@ -2277,6 +2438,37 @@ async function startServer(): Promise<void> {
       }
     });
     res.json({ok: true});
+  });
+
+  app.post('/api/admin/conversations/:sessionId/block', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const sessionId = sanitizeStr(req.params.sessionId, 64);
+    if (!isValidSessionId(sessionId)) {
+      res.status(400).json({error: 'Invalid session ID.'});
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const blocked = Boolean(body.blocked);
+
+    const summary = await withLock(`conv_${sessionId}`, async () => {
+      const conv =
+        (await readJsonFile<StoredConversation | null>(convPath(sessionId), null)) ??
+        createInitialConversation(sessionId);
+      const now = Date.now();
+      conv.summary.blocked = blocked;
+      if (blocked) {
+        conv.summary.blockedAt = now;
+        conv.summary.unreadByAdmin = 0;
+        clearActiveCallFields(conv.summary);
+      } else {
+        delete conv.summary.blockedAt;
+      }
+      conv.summary.updatedAt = now;
+      await writeJsonFile(convPath(sessionId), conv);
+      return conv.summary;
+    });
+
+    res.json({ok: true, conversation: summary});
   });
 
   app.post('/api/admin/conversations/:sessionId/custom-call', async (req, res) => {

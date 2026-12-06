@@ -63,6 +63,7 @@ const WELCOME_CALL_CACHE_KEY = 'chat_welcome_call_config_v1';
 const WELCOME_CALL_USED_PREFIX = 'chat_welcome_call_used_v1_';
 const PENDING_REPLIES_PREFIX = 'chat_pending_replies_v1_';
 const PENDING_STAGE_PREFIX = 'chat_pending_stage_v1_';
+const PENDING_EVALS_PREFIX = 'chat_pending_evals_v1_';
 const PWA_INSTALL_SYNCED_PREFIX = 'chat_pwa_install_synced_v1_';
 const SEQUENCE_CACHE_PREFIX = 'chat_seq_cfg_hosting_v1_';
 const KEYWORD_REPLIES_CACHE_KEY = 'chat_keyword_replies_hosting_v1';
@@ -90,6 +91,20 @@ interface PendingReplyItem {
   key: AutoReplyDispatchKey;
   item: WelcomeMessageItem;
   messageKind?: 'standard' | 'codePrompt';
+}
+
+interface PendingCustomerEvaluation {
+  id: string;
+  text: string;
+}
+
+class HttpStatusError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'HttpStatusError';
+    this.status = status;
+  }
 }
 
 function loadPendingReplies(sessionId: string): PendingReplyItem[] {
@@ -160,6 +175,50 @@ function savePendingStage(
   }
 }
 
+function loadPendingEvaluations(sessionId: string): PendingCustomerEvaluation[] {
+  try {
+    const raw = window.localStorage.getItem(
+      `${PENDING_EVALS_PREFIX}${sessionId}`,
+    );
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (x): x is PendingCustomerEvaluation =>
+        Boolean(x) &&
+        typeof x === 'object' &&
+        typeof (x as PendingCustomerEvaluation).id === 'string' &&
+        typeof (x as PendingCustomerEvaluation).text === 'string',
+    );
+  } catch {
+    return [];
+  }
+}
+
+function savePendingEvaluations(
+  sessionId: string,
+  items: PendingCustomerEvaluation[],
+): void {
+  try {
+    const key = `${PENDING_EVALS_PREFIX}${sessionId}`;
+    if (items.length === 0) {
+      window.localStorage.removeItem(key);
+    } else {
+      window.localStorage.setItem(key, JSON.stringify(items.slice(-20)));
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function removePendingEvaluationById(sessionId: string, evalId: string): void {
+  if (!evalId) return;
+  const remaining = loadPendingEvaluations(sessionId).filter(
+    (x) => x.id !== evalId,
+  );
+  savePendingEvaluations(sessionId, remaining);
+}
+
 function createSafeId(prefix = ''): string {
   const raw =
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -179,6 +238,18 @@ function isNetworkUnavailableError(error: unknown): boolean {
     msg.includes('failed to fetch') ||
     msg.includes('load failed')
   );
+}
+
+function isPermanentClientError(error: unknown): boolean {
+  if (error instanceof HttpStatusError) {
+    return (
+      error.status >= 400 &&
+      error.status < 500 &&
+      error.status !== 408 &&
+      error.status !== 429
+    );
+  }
+  return false;
 }
 
 export function formatCallDurationSummary(
@@ -208,6 +279,7 @@ export function formatCallDurationSummary(
 function normalizeServerConversation(
   sessionId: string,
   raw: Record<string, unknown>,
+  serverNow?: number,
 ): ConversationSummary {
   const codeStatus: CodeApplicationStatus =
     raw.codeStatus === 'pending' ||
@@ -215,6 +287,44 @@ function normalizeServerConversation(
     raw.codeStatus === 'rejected'
       ? raw.codeStatus
       : 'none';
+
+  const blocked = Boolean(raw.blocked);
+  const rawActiveCallType: CallLogType | undefined =
+    !blocked && (raw.activeCallType === 'video' || raw.activeCallType === 'audio')
+      ? raw.activeCallType
+      : undefined;
+  const rawActiveCallPhase: ConversationSummary['activeCallPhase'] =
+    rawActiveCallType &&
+    (raw.activeCallPhase === 'ringing' ||
+      raw.activeCallPhase === 'connecting' ||
+      raw.activeCallPhase === 'connected')
+      ? raw.activeCallPhase
+      : rawActiveCallType
+        ? 'ringing'
+        : undefined;
+
+  const localRefNow = Date.now();
+  const rawStartedAt =
+    rawActiveCallType && typeof raw.activeCallStartedAt === 'number'
+      ? raw.activeCallStartedAt
+      : undefined;
+  const rawUpdatedAt =
+    rawActiveCallType && typeof raw.activeCallUpdatedAt === 'number'
+      ? raw.activeCallUpdatedAt
+      : undefined;
+
+  const activeCallStartedAt =
+    rawStartedAt !== undefined
+      ? typeof serverNow === 'number'
+        ? localRefNow - Math.max(0, serverNow - rawStartedAt)
+        : rawStartedAt
+      : undefined;
+  const activeCallUpdatedAt =
+    rawUpdatedAt !== undefined
+      ? typeof serverNow === 'number'
+        ? localRefNow - Math.max(0, serverNow - rawUpdatedAt)
+        : rawUpdatedAt
+      : undefined;
 
   return {
     sessionId:
@@ -233,6 +343,13 @@ function normalizeServerConversation(
       typeof raw.messageCount === 'number' ? raw.messageCount : 0,
     unreadByAdmin:
       typeof raw.unreadByAdmin === 'number' ? raw.unreadByAdmin : 0,
+    blocked,
+    blockedAt:
+      typeof raw.blockedAt === 'number' ? raw.blockedAt : undefined,
+    activeCallType: rawActiveCallType,
+    activeCallPhase: rawActiveCallPhase,
+    activeCallStartedAt,
+    activeCallUpdatedAt,
     welcomeSent: Boolean(raw.welcomeSent),
     secondReplySent: Boolean(raw.secondReplySent),
     thirdReplySent: Boolean(raw.thirdReplySent),
@@ -435,6 +552,7 @@ class HostingMessagingService implements MessagingService {
   } | null = null;
   private latestConvSummary: ConversationSummary | null = null;
   private hasServerConvSnapshot = false;
+  private convMutationEpoch = 0;
   private isFlushingOutbox = false;
   private isResumingPending = false;
   private resumeRetryTimer: number | null = null;
@@ -458,7 +576,7 @@ class HostingMessagingService implements MessagingService {
       } catch {
         // Use HTTP fallback message
       }
-      throw new Error(msg);
+      throw new HttpStatusError(msg, res.status);
     }
     return (await res.json()) as T;
   }
@@ -480,15 +598,6 @@ class HostingMessagingService implements MessagingService {
       ...init,
       headers,
     });
-  }
-
-  private hasActiveOrPendingReply(sessionId: string): boolean {
-    return (
-      this.activeSequenceReservations.size > 0 ||
-      this.activeSequenceCount > 0 ||
-      loadPendingReplies(sessionId).length > 0 ||
-      loadPendingStage(sessionId) !== null
-    );
   }
 
   private runSerializedCommit<T>(fn: () => Promise<T>): Promise<T> {
@@ -560,11 +669,18 @@ class HostingMessagingService implements MessagingService {
     if (this.customerPollInFlight) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     this.customerPollInFlight = true;
+    const startEpoch = this.convMutationEpoch;
+    let shouldRepullAfterFinish = false;
     try {
       const data = await this.fetchJson<{
         conversation: Record<string, unknown> | null;
         messages: Array<Record<string, unknown>>;
       }>(`/api/conversations/${encodeURIComponent(this.sessionId)}`);
+
+      if (this.convMutationEpoch !== startEpoch) {
+        shouldRepullAfterFinish = true;
+        return;
+      }
 
       this.hasServerConvSnapshot = true;
       const normalizedConv = data.conversation
@@ -584,6 +700,11 @@ class HostingMessagingService implements MessagingService {
       const mapped = await normalizeServerMessages(
         Array.isArray(data.messages) ? data.messages : [],
       );
+      if (this.convMutationEpoch !== startEpoch) {
+        shouldRepullAfterFinish = true;
+        return;
+      }
+
       if (mapped.length > 0 || normalizedConv === null) {
         this.syncedMessages = mapped;
         await saveCachedMessages(this.sessionId, mapped);
@@ -593,6 +714,12 @@ class HostingMessagingService implements MessagingService {
       // Keep current cached messages when temporarily offline
     } finally {
       this.customerPollInFlight = false;
+      if (
+        shouldRepullAfterFinish &&
+        (this.customerListeners.size > 0 || this.customerConvListeners.size > 0)
+      ) {
+        void this.pullCustomerSessionFromHosting();
+      }
     }
   }
 
@@ -659,6 +786,8 @@ class HostingMessagingService implements MessagingService {
     };
     const handleFocusOrVisible = () => {
       if (document.visibilityState === 'visible') {
+        void this.flushOutbox();
+        void this.resumePendingReplies();
         void this.pullCustomerSessionFromHosting();
       }
     };
@@ -765,13 +894,17 @@ class HostingMessagingService implements MessagingService {
       try {
         const data = await this.adminFetchJson<{
           conversations?: Array<Record<string, unknown>>;
+          serverNow?: number;
         }>('/api/admin/conversations');
         if (!active) return;
+        const serverNow =
+          typeof data.serverNow === 'number' ? data.serverNow : undefined;
         const list = Array.isArray(data.conversations)
           ? data.conversations.map((item) =>
               normalizeServerConversation(
                 typeof item.sessionId === 'string' ? item.sessionId : '',
                 item,
+                serverNow,
               ),
             )
           : [];
@@ -793,7 +926,7 @@ class HostingMessagingService implements MessagingService {
       if (document.visibilityState === 'visible') {
         void fetchAndEmit();
       }
-    }, 3000);
+    }, 2000);
     const onVisible = () => {
       if (document.visibilityState === 'visible') {
         void fetchAndEmit();
@@ -909,19 +1042,19 @@ class HostingMessagingService implements MessagingService {
 
   private async flushOutbox(): Promise<void> {
     if (this.isFlushingOutbox) return;
-    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
 
     this.isFlushingOutbox = true;
     try {
       const queue = await loadOutboxQueue(this.sessionId);
       for (const item of queue) {
-        if (typeof navigator !== 'undefined' && !navigator.onLine) break;
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) break;
         try {
           await this.commitPayloadToHosting(item.payload);
           await removeOutboxMessage(this.sessionId, item.localId);
           await this.emitCustomerMessages();
         } catch (err) {
-          if (isNetworkUnavailableError(err)) {
+          if (!isPermanentClientError(err)) {
             break;
           }
           await removeOutboxMessage(this.sessionId, item.localId);
@@ -946,7 +1079,14 @@ class HostingMessagingService implements MessagingService {
       throw new Error('Cannot send an empty message.');
     }
 
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    if (this.latestConvSummary?.blocked) {
+      throw new HttpStatusError(
+        'You have been blocked from sending messages.',
+        403,
+      );
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       return this.queueMessageOffline({text: trimmed, attachments, audio});
     }
 
@@ -996,9 +1136,6 @@ class HostingMessagingService implements MessagingService {
 
     const msgId = createSafeId('msg');
     const now = Date.now();
-    let triggerKey: SequenceKey | null = null;
-    let shouldCheckKeywordReply = false;
-    let knownWelcomeSentForTrigger = false;
     let createdMessage: ChatMessage = {
       id: msgId,
       text: trimmed,
@@ -1010,119 +1147,17 @@ class HostingMessagingService implements MessagingService {
     };
 
     await this.runSerializedCommit(async () => {
-      let existingConv = this.latestConvSummary;
-      if (!this.hasServerConvSnapshot) {
-        const current = await this.fetchJson<{
-          conversation: Record<string, unknown> | null;
-        }>(`/api/conversations/${encodeURIComponent(this.sessionId)}`);
-        this.hasServerConvSnapshot = true;
-        existingConv = current.conversation
-          ? normalizeServerConversation(this.sessionId, current.conversation)
-          : null;
-        this.latestConvSummary = existingConv;
+      let localCallUsed = false;
+      try {
+        localCallUsed =
+          window.localStorage.getItem(
+            `${WELCOME_CALL_USED_PREFIX}${this.sessionId}`,
+          ) === '1';
+      } catch {
+        localCallUsed = false;
       }
-
-      const replyAlreadyInFlight = this.hasActiveOrPendingReply(this.sessionId);
-      let welcomeCallCompleted = false;
-
-      if (!existingConv) {
-        triggerKey = replyAlreadyInFlight ? null : 'welcome';
-        knownWelcomeSentForTrigger = false;
-      } else {
-        const wasWelcomeSent = Boolean(existingConv.welcomeSent);
-        knownWelcomeSentForTrigger = wasWelcomeSent;
-        const wasSecondSent = Boolean(existingConv.secondReplySent);
-        const wasThirdSent = Boolean(existingConv.thirdReplySent);
-        const wasFourthSent = Boolean(existingConv.fourthReplySent);
-        const wasCodePromptSent = Boolean(existingConv.codePromptSent);
-        const wasPostCodeReplySent = Boolean(existingConv.postCodeReplySent);
-        const wasCustomCallUsed = Boolean(existingConv.customCallUsed);
-        const codeStatus = existingConv.codeStatus || 'none';
-
-        let localCallUsed = false;
-        try {
-          localCallUsed =
-            window.localStorage.getItem(
-              `${WELCOME_CALL_USED_PREFIX}${this.sessionId}`,
-            ) === '1';
-        } catch {
-          localCallUsed = false;
-        }
-        welcomeCallCompleted =
-          Boolean(existingConv.welcomeCallUsed) || localCallUsed;
-
-        let welcomeCallEnabled = false;
-        if (wasFourthSent && !welcomeCallCompleted) {
-          let resolvedCallCfg: {enabled?: boolean; videoId?: string} | null = null;
-          if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-            try {
-              resolvedCallCfg = await this.fetchJson<{
-                enabled?: boolean;
-                videoId?: string;
-              }>('/api/settings/welcome-call');
-            } catch {
-              resolvedCallCfg = null;
-            }
-          }
-          if (!resolvedCallCfg) {
-            try {
-              const cachedCallRaw = window.localStorage.getItem(
-                WELCOME_CALL_CACHE_KEY,
-              );
-              if (cachedCallRaw) {
-                resolvedCallCfg = JSON.parse(cachedCallRaw) as {
-                  enabled?: boolean;
-                  videoId?: string;
-                };
-              }
-            } catch {
-              resolvedCallCfg = null;
-            }
-          }
-          if (resolvedCallCfg) {
-            const hasVideo =
-              typeof resolvedCallCfg.videoId === 'string' &&
-              resolvedCallCfg.videoId.trim().length > 0;
-            welcomeCallEnabled =
-              Boolean(resolvedCallCfg.enabled) && hasVideo;
-          } else {
-            welcomeCallEnabled = false;
-          }
-        }
-
-        const welcomeStageDone =
-          wasFourthSent && (welcomeCallCompleted || !welcomeCallEnabled);
-
-        if (!replyAlreadyInFlight) {
-          if (!wasWelcomeSent) {
-            triggerKey = 'welcome';
-          } else if (!wasSecondSent) {
-            triggerKey = 'secondReply';
-          } else if (!wasThirdSent) {
-            triggerKey = 'thirdReply';
-          } else if (!wasFourthSent) {
-            triggerKey = 'fourthReply';
-          } else if (welcomeStageDone && !wasCodePromptSent) {
-            triggerKey = 'codePrompt';
-          } else if (
-            codeStatus === 'approved' &&
-            !wasCustomCallUsed &&
-            !wasPostCodeReplySent
-          ) {
-            triggerKey = 'postCodeReply';
-          } else if (
-            wasWelcomeSent &&
-            wasSecondSent &&
-            wasThirdSent &&
-            wasFourthSent &&
-            welcomeStageDone &&
-            wasCodePromptSent &&
-            trimmed.length > 0
-          ) {
-            shouldCheckKeywordReply = true;
-          }
-        }
-      }
+      const welcomeCallCompleted =
+        Boolean(this.latestConvSummary?.welcomeCallUsed) || localCallUsed;
 
       const bodyPayload: Record<string, unknown> = {
         id: msgId,
@@ -1147,15 +1182,30 @@ class HostingMessagingService implements MessagingService {
         bodyPayload.welcomeCallUsed = true;
       }
 
-      const res = await this.fetchJson<{
+      this.convMutationEpoch += 1;
+      let res: {
         ok: boolean;
         conversation: Record<string, unknown>;
         message: Record<string, unknown>;
-      }>(`/api/conversations/${encodeURIComponent(this.sessionId)}/messages`, {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify(bodyPayload),
-      });
+      };
+      try {
+        res = await this.fetchJson<{
+          ok: boolean;
+          conversation: Record<string, unknown>;
+          message: Record<string, unknown>;
+        }>(`/api/conversations/${encodeURIComponent(this.sessionId)}/messages`, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(bodyPayload),
+        });
+      } catch (err) {
+        this.convMutationEpoch += 1;
+        if (err instanceof HttpStatusError && err.status === 403) {
+          this.markLocalConversationBlocked();
+        }
+        throw err;
+      }
+      this.convMutationEpoch += 1;
 
       this.hasServerConvSnapshot = true;
       this.latestConvSummary = normalizeServerConversation(
@@ -1174,33 +1224,7 @@ class HostingMessagingService implements MessagingService {
       }
       await this.emitCustomerMessages();
 
-      if (triggerKey) {
-        savePendingStage(this.sessionId, triggerKey);
-        const reservationId = createSafeId('seqres');
-        this.activeSequenceReservations.add(reservationId);
-        void this.triggerSequence(
-          this.sessionId,
-          triggerKey,
-          reservationId,
-          knownWelcomeSentForTrigger,
-          trimmed,
-        );
-      } else if (shouldCheckKeywordReply) {
-        const reservationId = createSafeId('kwres');
-        this.activeSequenceReservations.add(reservationId);
-        void this.triggerKeywordReplyIfMatched(
-          this.sessionId,
-          trimmed,
-          reservationId,
-        );
-      } else if (
-        (loadPendingReplies(this.sessionId).length > 0 ||
-          loadPendingStage(this.sessionId) !== null) &&
-        !this.isResumingPending &&
-        this.activeSequenceCount === 0
-      ) {
-        void this.resumePendingReplies();
-      }
+      void this.enqueueCustomerAutoReplyCheck(this.sessionId, trimmed);
     });
 
     // Customer message status lifecycle: ✓ -> ✓✓ -> ○
@@ -1241,6 +1265,7 @@ class HostingMessagingService implements MessagingService {
   private async ensureConversationOnServer(): Promise<void> {
     if (this.latestConvSummary) return;
     try {
+      this.convMutationEpoch += 1;
       const res = await this.fetchJson<{
         conversation: Record<string, unknown>;
       }>(`/api/conversations/${encodeURIComponent(this.sessionId)}/stage`, {
@@ -1248,6 +1273,7 @@ class HostingMessagingService implements MessagingService {
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({}),
       });
+      this.convMutationEpoch += 1;
       this.hasServerConvSnapshot = true;
       this.latestConvSummary = normalizeServerConversation(
         this.sessionId,
@@ -1259,31 +1285,205 @@ class HostingMessagingService implements MessagingService {
     }
   }
 
-  private async markStageCompleted(
+  private async markStageCompletedStrict(
     sessionId: string,
     key: SequenceKey,
-  ): Promise<void> {
+  ): Promise<ConversationSummary | null> {
     const field = STAGE_COMPLETED_FIELD_MAP[key];
-    if (!field) return;
-    try {
-      const res = await this.fetchJson<{
-        conversation: Record<string, unknown>;
-      }>(`/api/conversations/${encodeURIComponent(sessionId)}/stage`, {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({[field]: true}),
-      });
-      if (sessionId === this.sessionId && res.conversation) {
+    if (!field) {
+      return sessionId === this.sessionId ? this.latestConvSummary : null;
+    }
+    this.convMutationEpoch += 1;
+    const res = await this.fetchJson<{
+      conversation: Record<string, unknown>;
+    }>(`/api/conversations/${encodeURIComponent(sessionId)}/stage`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({[field]: true}),
+    });
+    this.convMutationEpoch += 1;
+    if (res.conversation) {
+      const normalized = normalizeServerConversation(sessionId, res.conversation);
+      if (sessionId === this.sessionId) {
         this.hasServerConvSnapshot = true;
-        this.latestConvSummary = normalizeServerConversation(
-          sessionId,
-          res.conversation,
-        );
+        this.latestConvSummary = normalized;
         this.emitCustomerConversation();
       }
-    } catch {
-      // Non-fatal if offline
+      return normalized;
     }
+    return sessionId === this.sessionId ? this.latestConvSummary : null;
+  }
+
+  private async isWelcomeCallEnabledForSession(): Promise<boolean> {
+    let resolvedCallCfg: {enabled?: boolean; videoId?: string} | null = null;
+    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+      try {
+        resolvedCallCfg = await this.fetchJson<{
+          enabled?: boolean;
+          videoId?: string;
+        }>('/api/settings/welcome-call');
+      } catch {
+        resolvedCallCfg = null;
+      }
+    }
+    if (!resolvedCallCfg) {
+      try {
+        const cachedCallRaw = window.localStorage.getItem(
+          WELCOME_CALL_CACHE_KEY,
+        );
+        if (cachedCallRaw) {
+          resolvedCallCfg = JSON.parse(cachedCallRaw) as {
+            enabled?: boolean;
+            videoId?: string;
+          };
+        }
+      } catch {
+        resolvedCallCfg = null;
+      }
+    }
+    if (!resolvedCallCfg) return false;
+    const hasVideo =
+      typeof resolvedCallCfg.videoId === 'string' &&
+      resolvedCallCfg.videoId.trim().length > 0;
+    return Boolean(resolvedCallCfg.enabled) && hasVideo;
+  }
+
+  private async resolveNextAutoReplyStep(
+    sessionId: string,
+    conv: ConversationSummary,
+  ): Promise<SequenceKey | 'keywordReply' | 'WAIT_FOR_WELCOME_CALL' | 'DONE'> {
+    const wasWelcomeSent = Boolean(conv.welcomeSent);
+    const wasSecondSent = Boolean(conv.secondReplySent);
+    const wasThirdSent = Boolean(conv.thirdReplySent);
+    const wasFourthSent = Boolean(conv.fourthReplySent);
+    const wasCodePromptSent = Boolean(conv.codePromptSent);
+    const wasPostCodeReplySent = Boolean(conv.postCodeReplySent);
+    const wasCustomCallUsed = Boolean(conv.customCallUsed);
+    const codeStatus = conv.codeStatus || 'none';
+
+    let localCallUsed = false;
+    try {
+      localCallUsed =
+        window.localStorage.getItem(`${WELCOME_CALL_USED_PREFIX}${sessionId}`) ===
+        '1';
+    } catch {
+      localCallUsed = false;
+    }
+    const welcomeCallCompleted = Boolean(conv.welcomeCallUsed) || localCallUsed;
+
+    let welcomeCallEnabled = false;
+    if (wasFourthSent && !welcomeCallCompleted) {
+      welcomeCallEnabled = await this.isWelcomeCallEnabledForSession();
+    }
+    const welcomeStageDone =
+      wasFourthSent && (welcomeCallCompleted || !welcomeCallEnabled);
+
+    if (!wasWelcomeSent) return 'welcome';
+    if (!wasSecondSent) return 'secondReply';
+    if (!wasThirdSent) return 'thirdReply';
+    if (!wasFourthSent) return 'fourthReply';
+    if (!welcomeStageDone) return 'WAIT_FOR_WELCOME_CALL';
+    if (!wasCodePromptSent) return 'codePrompt';
+    if (
+      codeStatus === 'approved' &&
+      !wasCustomCallUsed &&
+      !wasPostCodeReplySent
+    ) {
+      return 'postCodeReply';
+    }
+    if (
+      wasWelcomeSent &&
+      wasSecondSent &&
+      wasThirdSent &&
+      wasFourthSent &&
+      welcomeStageDone &&
+      wasCodePromptSent
+    ) {
+      return 'keywordReply';
+    }
+    return 'DONE';
+  }
+
+  private async fetchAuthoritativeConversation(
+    sessionId: string,
+  ): Promise<ConversationSummary | null> {
+    let conv = sessionId === this.sessionId ? this.latestConvSummary : null;
+    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+      try {
+        const res = await this.fetchJson<{
+          conversation: Record<string, unknown> | null;
+        }>(`/api/conversations/${encodeURIComponent(sessionId)}`);
+        conv = res.conversation
+          ? normalizeServerConversation(sessionId, res.conversation)
+          : null;
+        if (sessionId === this.sessionId) {
+          this.hasServerConvSnapshot = true;
+          this.latestConvSummary = conv;
+          this.emitCustomerConversation();
+        }
+      } catch (err) {
+        if (!conv && !isPermanentClientError(err)) {
+          throw err;
+        }
+      }
+    }
+    return conv;
+  }
+
+  private async getSequenceConfigWithOfflineFallback(
+    key: SequenceKey,
+  ): Promise<WelcomeConfig> {
+    const shouldForceRefresh =
+      typeof navigator === 'undefined' || navigator.onLine !== false;
+    try {
+      return await this.getSequenceConfig(key, false, shouldForceRefresh);
+    } catch (err) {
+      const cached = this.readSequenceCache(key);
+      if (cached) return cached;
+      throw err;
+    }
+  }
+
+  private buildPendingEntriesForSequence(
+    key: SequenceKey,
+    items: WelcomeMessageItem[],
+  ): PendingReplyItem[] {
+    const idPrefixMap: Record<SequenceKey, string> = {
+      welcome: 'wel',
+      secondReply: 'seq2',
+      thirdReply: 'seq3',
+      fourthReply: 'seq4',
+      afterCall: 'acall',
+      repeatCall: 'rcall',
+      codePrompt: 'cprompt',
+      postCodeReply: 'pcode',
+    };
+    return items.map((item, i) => {
+      const isLastItem = i === items.length - 1;
+      const messageKind =
+        key === 'codePrompt' && isLastItem ? 'codePrompt' : undefined;
+      const sanitizedAudio =
+        item.type === 'audio' && item.audio
+          ? {
+              storageId: item.audio.storageId,
+              fileName: item.audio.fileName,
+              mimeType: item.audio.mimeType,
+              durationSec: item.audio.durationSec,
+            }
+          : undefined;
+      return {
+        id: createSafeId('pend'),
+        msgId: createSafeId(idPrefixMap[key]),
+        key,
+        item: {
+          id: item.id,
+          type: item.type,
+          text: item.text,
+          audio: sanitizedAudio,
+        },
+        messageKind,
+      };
+    });
   }
 
   private async sendSingleSequenceItem(
@@ -1335,6 +1535,7 @@ class HostingMessagingService implements MessagingService {
       payload.stageField = stageField;
     }
 
+    this.convMutationEpoch += 1;
     const res = await this.fetchJson<{
       conversation: Record<string, unknown>;
       message: Record<string, unknown>;
@@ -1343,6 +1544,7 @@ class HostingMessagingService implements MessagingService {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(payload),
     });
+    this.convMutationEpoch += 1;
 
     if (sessionId === this.sessionId) {
       this.hasServerConvSnapshot = true;
@@ -1361,7 +1563,7 @@ class HostingMessagingService implements MessagingService {
     }
   }
 
-  private schedulePendingResume(delayMs = 4000): void {
+  private schedulePendingResume(delayMs = 2500): void {
     if (this.resumeRetryTimer !== null) return;
     this.resumeRetryTimer = window.setTimeout(() => {
       this.resumeRetryTimer = null;
@@ -1369,134 +1571,124 @@ class HostingMessagingService implements MessagingService {
     }, delayMs);
   }
 
-  private async resumePendingReplies(): Promise<void> {
-    if (this.isResumingPending) return;
-    const sessionId = this.sessionId;
-    const pending = loadPendingReplies(sessionId);
-    let pendingStage = loadPendingStage(sessionId);
-
-    if (
-      pending.length === 0 &&
-      !pendingStage &&
-      this.latestConvSummary &&
-      this.latestConvSummary.messageCount > 0 &&
-      this.latestConvSummary.welcomeSent !== true &&
-      !this.latestConvSummary.lastCallAt
-    ) {
-      pendingStage = 'welcome';
-      savePendingStage(sessionId, 'welcome');
-    }
-
-    if (pending.length === 0 && !pendingStage) return;
-
-    this.isResumingPending = true;
-    const epoch = this.sequenceEpoch;
-    const reservationId = createSafeId('seqres');
-    this.activeSequenceReservations.add(reservationId);
-    this.activeSequenceCount += 1;
-
-    let stageToTriggerAfter: SequenceKey | null = null;
-
-    const task = this.sequenceQueue.then(async () => {
-      try {
-        while (this.sequenceEpoch === epoch) {
-          const rawQueue = loadPendingReplies(sessionId);
-          if (rawQueue.length === 0) break;
-          if (typeof navigator !== 'undefined' && !navigator.onLine) break;
-
-          const welcomeIdx = rawQueue.findIndex((x) => x.key === 'welcome');
-          const entry = welcomeIdx >= 0 ? rawQueue[welcomeIdx] : rawQueue[0];
-          const remainingWithoutEntry = rawQueue.filter(
-            (x) => x.id !== entry.id,
-          );
-          const isFinalItemForKey = !remainingWithoutEntry.some(
-            (x) => x.key === entry.key,
-          );
-
-          this.setRemoteTyping(true);
-          const delayMs = entry.item.type === 'audio' ? 5000 : 2000;
-          const shouldContinue = await this.waitWithEpoch(delayMs, epoch);
-          if (!shouldContinue) break;
-
-          await this.sendSingleSequenceItem(
-            sessionId,
-            entry.key,
-            entry.item,
-            entry.messageKind,
-            entry.msgId,
-            true,
-            isFinalItemForKey,
-          );
-
-          const after = loadPendingReplies(sessionId).filter(
-            (x) => x.id !== entry.id,
-          );
-          savePendingReplies(sessionId, after);
-        }
-
-        if (
-          this.sequenceEpoch === epoch &&
-          loadPendingReplies(sessionId).length === 0
-        ) {
-          const stage = loadPendingStage(sessionId);
-          if (stage) {
-            stageToTriggerAfter = stage;
-          }
-        }
-      } catch (err) {
-        if (!isNetworkUnavailableError(err)) {
-          savePendingReplies(sessionId, []);
-          savePendingStage(sessionId, null);
-        } else if (
-          this.sequenceEpoch === epoch &&
-          (loadPendingReplies(sessionId).length > 0 ||
-            loadPendingStage(sessionId) !== null) &&
-          (typeof navigator === 'undefined' || navigator.onLine)
-        ) {
-          this.schedulePendingResume(4000);
-        }
-      } finally {
-        this.isResumingPending = false;
-        this.activeSequenceReservations.delete(reservationId);
-        this.activeSequenceCount = Math.max(0, this.activeSequenceCount - 1);
-        if (this.activeSequenceCount === 0 || this.sequenceEpoch !== epoch) {
-          this.setRemoteTyping(false);
-        }
+  private async drainPendingReplies(
+    sessionId: string,
+    epoch: number,
+  ): Promise<void> {
+    while (this.sequenceEpoch === epoch) {
+      const rawQueue = loadPendingReplies(sessionId);
+      if (rawQueue.length === 0) break;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        throw new TypeError('Offline while draining auto-replies');
       }
-    });
 
-    this.sequenceQueue = task.catch(() => {});
-    await task;
+      const welcomeIdx = rawQueue.findIndex((x) => x.key === 'welcome');
+      const entry = welcomeIdx >= 0 ? rawQueue[welcomeIdx] : rawQueue[0];
+      const remainingWithoutEntry = rawQueue.filter((x) => x.id !== entry.id);
+      const isFinalItemForKey = !remainingWithoutEntry.some(
+        (x) => x.key === entry.key,
+      );
 
-    if (stageToTriggerAfter && this.sequenceEpoch === epoch) {
-      await this.triggerSequence(sessionId, stageToTriggerAfter);
+      this.setRemoteTyping(true);
+      const delayMs = entry.item.type === 'audio' ? 5000 : 2000;
+      const shouldContinue = await this.waitWithEpoch(delayMs, epoch);
+      if (!shouldContinue) break;
+
+      try {
+        await this.sendSingleSequenceItem(
+          sessionId,
+          entry.key,
+          entry.item,
+          entry.messageKind,
+          entry.msgId,
+          false,
+          isFinalItemForKey,
+        );
+      } catch (err) {
+        if (isPermanentClientError(err)) {
+          const filtered = loadPendingReplies(sessionId).filter(
+            (x) => x.id !== entry.id,
+          );
+          savePendingReplies(sessionId, filtered);
+          if (isFinalItemForKey && entry.key !== 'keywordReply') {
+            try {
+              await this.markStageCompletedStrict(sessionId, entry.key);
+            } catch {
+              // Ignore permanent failure
+            }
+          }
+          continue;
+        }
+        throw err;
+      }
+
+      const after = loadPendingReplies(sessionId).filter(
+        (x) => x.id !== entry.id,
+      );
+      savePendingReplies(sessionId, after);
     }
   }
 
-  private async dispatchMatchedKeywordEntries(
+  private async prepareNamedSequence(
+    sessionId: string,
+    key: 'afterCall' | 'repeatCall',
+    epoch: number,
+  ): Promise<boolean> {
+    if (this.sequenceEpoch !== epoch) return false;
+    savePendingStage(sessionId, key);
+
+    const config = await this.getSequenceConfigWithOfflineFallback(key);
+    if (this.sequenceEpoch !== epoch) return false;
+
+    const itemsToSend = config.enabled
+      ? config.messages.filter((item) =>
+          item.type === 'audio'
+            ? Boolean(item.audio?.storageId)
+            : item.text.trim().length > 0,
+        )
+      : [];
+
+    if (!config.enabled || itemsToSend.length === 0) {
+      savePendingStage(sessionId, null);
+      return false;
+    }
+
+    await this.ensureConversationOnServer();
+    if (this.sequenceEpoch !== epoch) return false;
+
+    const newEntries = this.buildPendingEntriesForSequence(key, itemsToSend);
+    savePendingReplies(sessionId, [
+      ...loadPendingReplies(sessionId),
+      ...newEntries,
+    ]);
+    savePendingStage(sessionId, null);
+    return true;
+  }
+
+  private async queueMatchedKeywordEntries(
     sessionId: string,
     customerText: string,
     epoch: number,
-  ): Promise<void> {
-    if (this.sequenceEpoch !== epoch || !customerText.trim()) return;
+  ): Promise<boolean> {
+    if (this.sequenceEpoch !== epoch || !customerText.trim()) return false;
 
     let config: KeywordRepliesConfig;
     const shouldForceRefresh =
       typeof navigator === 'undefined' || navigator.onLine !== false;
     try {
       config = await this.getKeywordRepliesConfig(false, shouldForceRefresh);
-    } catch {
-      try {
-        config = await this.getKeywordRepliesConfig(false, false);
-      } catch {
-        return;
+    } catch (err) {
+      const cached = this.readKeywordRepliesCache();
+      if (!cached) {
+        throw err;
       }
+      config = cached;
     }
-    if (this.sequenceEpoch !== epoch) return;
+    if (this.sequenceEpoch !== epoch) return false;
 
     const match = matchKeywordReplyRule(customerText, config);
     if (!match || match.activeMessages.length === 0) {
-      return;
+      return false;
     }
 
     const newEntries: PendingReplyItem[] = match.activeMessages.map((item) => {
@@ -1524,230 +1716,222 @@ class HostingMessagingService implements MessagingService {
 
     const mergedPending = [...loadPendingReplies(sessionId), ...newEntries];
     savePendingReplies(sessionId, mergedPending);
+    return true;
+  }
 
-    for (let i = 0; i < newEntries.length; i++) {
-      if (this.sequenceEpoch !== epoch) break;
-      const entry = newEntries[i];
+  private async evaluateSingleCustomerMessage(
+    sessionId: string,
+    evalEntry: PendingCustomerEvaluation,
+    epoch: number,
+  ): Promise<void> {
+    if (this.sequenceEpoch !== epoch) return;
 
-      this.setRemoteTyping(true);
-      const delayMs = entry.item.type === 'audio' ? 5000 : 2000;
-      const shouldContinue = await this.waitWithEpoch(delayMs, epoch);
-      if (!shouldContinue) break;
+    let conv = await this.fetchAuthoritativeConversation(sessionId);
+    if (this.sequenceEpoch !== epoch) return;
+    if (!conv) {
+      removePendingEvaluationById(sessionId, evalEntry.id);
+      return;
+    }
 
-      await this.sendSingleSequenceItem(
+    for (let step = 0; step < 8; step++) {
+      if (this.sequenceEpoch !== epoch) return;
+
+      const action = await this.resolveNextAutoReplyStep(sessionId, conv);
+      if (this.sequenceEpoch !== epoch) return;
+
+      if (action === 'WAIT_FOR_WELCOME_CALL' || action === 'DONE') {
+        removePendingEvaluationById(sessionId, evalEntry.id);
+        return;
+      }
+
+      if (action === 'keywordReply') {
+        if (evalEntry.text.trim()) {
+          const queued = await this.queueMatchedKeywordEntries(
+            sessionId,
+            evalEntry.text,
+            epoch,
+          );
+          removePendingEvaluationById(sessionId, evalEntry.id);
+          if (queued) {
+            await this.drainPendingReplies(sessionId, epoch);
+          }
+        } else {
+          removePendingEvaluationById(sessionId, evalEntry.id);
+        }
+        return;
+      }
+
+      if (!evalEntry.id) {
+        savePendingStage(sessionId, action);
+      }
+      const config = await this.getSequenceConfigWithOfflineFallback(action);
+      if (this.sequenceEpoch !== epoch) return;
+
+      let itemsToSend = config.enabled
+        ? config.messages.filter((item) =>
+            item.type === 'audio'
+              ? Boolean(item.audio?.storageId)
+              : item.text.trim().length > 0,
+          )
+        : [];
+
+      if (action === 'codePrompt' && config.enabled && itemsToSend.length === 0) {
+        itemsToSend = [
+          {
+            id: 'default_code_prompt',
+            type: 'text',
+            text: 'Please enter your code number below and tap Apply.',
+          },
+        ];
+      }
+
+      if (!config.enabled || itemsToSend.length === 0) {
+        const updatedConv = await this.markStageCompletedStrict(
+          sessionId,
+          action,
+        );
+        if (!evalEntry.id) {
+          savePendingStage(sessionId, null);
+        }
+        if (updatedConv) {
+          conv = updatedConv;
+          continue;
+        }
+        removePendingEvaluationById(sessionId, evalEntry.id);
+        return;
+      }
+
+      const newEntries = this.buildPendingEntriesForSequence(action, itemsToSend);
+      savePendingReplies(sessionId, [
+        ...loadPendingReplies(sessionId),
+        ...newEntries,
+      ]);
+      if (!evalEntry.id) {
+        savePendingStage(sessionId, null);
+      }
+      removePendingEvaluationById(sessionId, evalEntry.id);
+
+      await this.drainPendingReplies(sessionId, epoch);
+      return;
+    }
+
+    removePendingEvaluationById(sessionId, evalEntry.id);
+  }
+
+  private markLocalConversationBlocked(): void {
+    savePendingReplies(this.sessionId, []);
+    savePendingStage(this.sessionId, null);
+    savePendingEvaluations(this.sessionId, []);
+    this.setRemoteTyping(false);
+    this.hasServerConvSnapshot = true;
+    const base = this.latestConvSummary ?? {
+      sessionId: this.sessionId,
+      customerLabel: `Customer ${this.sessionId.slice(-4).toUpperCase()}`,
+      lastMessageText: '',
+      lastSender: 'customer' as const,
+      messageCount: this.syncedMessages.length,
+      unreadByAdmin: 0,
+      welcomeSent: false,
+      secondReplySent: false,
+      thirdReplySent: false,
+      fourthReplySent: false,
+      welcomeCallUsed: false,
+      codePromptSent: false,
+      postCodeReplySent: false,
+      submittedCode: '',
+      codeStatus: 'none' as const,
+      customCallVideoId: '',
+      customCallVideoFileName: '',
+      customCallVideoMimeType: 'video/mp4',
+      customCallDurationMin: 0,
+      customCallUsed: false,
+      updatedAt: Date.now(),
+    };
+    this.latestConvSummary = {
+      ...base,
+      blocked: true,
+      activeCallType: undefined,
+      activeCallPhase: undefined,
+      activeCallStartedAt: undefined,
+      activeCallUpdatedAt: undefined,
+    };
+    this.emitCustomerConversation();
+    void this.pullCustomerSessionFromHosting();
+  }
+
+  private async runAutoReplyPipeline(
+    sessionId: string,
+    epoch: number,
+  ): Promise<void> {
+    if (this.sequenceEpoch !== epoch || this.latestConvSummary?.blocked) return;
+
+    await this.drainPendingReplies(sessionId, epoch);
+
+    const leftoverStage = loadPendingStage(sessionId);
+    if (
+      this.sequenceEpoch === epoch &&
+      (leftoverStage === 'afterCall' || leftoverStage === 'repeatCall')
+    ) {
+      const prepared = await this.prepareNamedSequence(
         sessionId,
-        'keywordReply',
-        entry.item,
-        undefined,
-        entry.msgId,
-        false,
-        false,
+        leftoverStage,
+        epoch,
       );
+      if (prepared) {
+        await this.drainPendingReplies(sessionId, epoch);
+      }
+    } else if (this.sequenceEpoch === epoch && leftoverStage !== null) {
+      // An earlier conversation stage failed before queueing items; ensure it finishes before new evaluations
+      await this.evaluateSingleCustomerMessage(
+        sessionId,
+        {id: '', text: ''},
+        epoch,
+      );
+    }
 
-      const remaining = loadPendingReplies(sessionId).filter(
-        (x) => x.id !== entry.id,
-      );
-      savePendingReplies(sessionId, remaining);
+    while (this.sequenceEpoch === epoch) {
+      if (this.latestConvSummary?.blocked) break;
+      const evals = loadPendingEvaluations(sessionId);
+      if (evals.length === 0) break;
+      await this.evaluateSingleCustomerMessage(sessionId, evals[0], epoch);
+      await this.drainPendingReplies(sessionId, epoch);
     }
   }
 
-  private async triggerSequence(
+  private async enqueueCustomerAutoReplyCheck(
     sessionId: string,
-    key: SequenceKey,
-    existingReservationId?: string,
-    knownWelcomeSent?: boolean,
-    keywordFallbackText?: string,
+    customerText: string,
   ): Promise<void> {
+    if (this.latestConvSummary?.blocked) return;
+    const evalEntry: PendingCustomerEvaluation = {
+      id: createSafeId('eval'),
+      text: customerText,
+    };
+    savePendingEvaluations(sessionId, [
+      ...loadPendingEvaluations(sessionId),
+      evalEntry,
+    ]);
+
     const epoch = this.sequenceEpoch;
-    const reservationId = existingReservationId || createSafeId('seqres');
+    const reservationId = createSafeId('seqres');
     this.activeSequenceReservations.add(reservationId);
     this.activeSequenceCount += 1;
 
-    const idPrefixMap: Record<SequenceKey, string> = {
-      welcome: 'wel',
-      secondReply: 'seq2',
-      thirdReply: 'seq3',
-      fourthReply: 'seq4',
-      afterCall: 'acall',
-      repeatCall: 'rcall',
-      codePrompt: 'cprompt',
-      postCodeReply: 'pcode',
-    };
-
     const task = this.sequenceQueue.then(async () => {
-      let effectiveKey: SequenceKey = key;
       try {
-        if (this.sequenceEpoch !== epoch) return;
-
-        const requiresWelcomeFirst =
-          effectiveKey === 'secondReply' ||
-          effectiveKey === 'thirdReply' ||
-          effectiveKey === 'fourthReply' ||
-          effectiveKey === 'codePrompt' ||
-          effectiveKey === 'postCodeReply';
-        if (requiresWelcomeFirst) {
-          if (knownWelcomeSent === false) {
-            effectiveKey = 'welcome';
-          } else if (
-            knownWelcomeSent === undefined &&
-            sessionId === this.sessionId &&
-            this.latestConvSummary
-          ) {
-            if (this.latestConvSummary.welcomeSent !== true) {
-              effectiveKey = 'welcome';
-            }
-          } else if (knownWelcomeSent === undefined) {
-            try {
-              const res = await this.fetchJson<{
-                conversation: Record<string, unknown> | null;
-              }>(`/api/conversations/${encodeURIComponent(sessionId)}`);
-              if (res.conversation && res.conversation.welcomeSent !== true) {
-                effectiveKey = 'welcome';
-              }
-            } catch {
-              // Proceed if check unavailable
-            }
-          }
-        }
-
-        const shouldForceRefresh =
-          typeof navigator === 'undefined' || navigator.onLine !== false;
-        let config: WelcomeConfig;
-        try {
-          config = await this.getSequenceConfig(
-            effectiveKey,
-            false,
-            shouldForceRefresh,
-          );
-        } catch {
-          config = await this.getSequenceConfig(effectiveKey, false, false);
-        }
-        if (this.sequenceEpoch !== epoch) return;
-
-        if (!config.enabled) {
-          await this.markStageCompleted(sessionId, effectiveKey);
-          savePendingStage(sessionId, null);
-          if (
-            (effectiveKey === 'codePrompt' ||
-              effectiveKey === 'postCodeReply') &&
-            keywordFallbackText?.trim()
-          ) {
-            await this.dispatchMatchedKeywordEntries(
-              sessionId,
-              keywordFallbackText,
-              epoch,
-            );
-          }
-          return;
-        }
-
-        let itemsToSend = config.messages.filter((item) =>
-          item.type === 'audio'
-            ? Boolean(item.audio?.storageId)
-            : item.text.trim().length > 0,
-        );
-
-        if (effectiveKey === 'codePrompt' && itemsToSend.length === 0) {
-          itemsToSend = [
-            {
-              id: 'default_code_prompt',
-              type: 'text',
-              text: 'Please enter your code number below and tap Apply.',
-            },
-          ];
-        }
-
-        if (itemsToSend.length === 0) {
-          await this.markStageCompleted(sessionId, effectiveKey);
-          savePendingStage(sessionId, null);
-          if (
-            (effectiveKey === 'codePrompt' ||
-              effectiveKey === 'postCodeReply') &&
-            keywordFallbackText?.trim()
-          ) {
-            await this.dispatchMatchedKeywordEntries(
-              sessionId,
-              keywordFallbackText,
-              epoch,
-            );
-          }
-          return;
-        }
-
-        if (effectiveKey === 'afterCall' || effectiveKey === 'repeatCall') {
-          await this.ensureConversationOnServer();
-          if (this.sequenceEpoch !== epoch) return;
-        }
-
-        const newEntries: PendingReplyItem[] = itemsToSend.map((item, i) => {
-          const isLastItem = i === itemsToSend.length - 1;
-          const messageKind =
-            effectiveKey === 'codePrompt' && isLastItem
-              ? 'codePrompt'
-              : undefined;
-          const sanitizedAudio =
-            item.type === 'audio' && item.audio
-              ? {
-                  storageId: item.audio.storageId,
-                  fileName: item.audio.fileName,
-                  mimeType: item.audio.mimeType,
-                  durationSec: item.audio.durationSec,
-                }
-              : undefined;
-          return {
-            id: createSafeId('pend'),
-            msgId: createSafeId(idPrefixMap[effectiveKey]),
-            key: effectiveKey,
-            item: {
-              id: item.id,
-              type: item.type,
-              text: item.text,
-              audio: sanitizedAudio,
-            },
-            messageKind,
-          };
-        });
-
-        const mergedPending = [...loadPendingReplies(sessionId), ...newEntries];
-        savePendingReplies(sessionId, mergedPending);
-        savePendingStage(sessionId, null);
-
-        for (let i = 0; i < newEntries.length; i++) {
-          if (this.sequenceEpoch !== epoch) break;
-          const entry = newEntries[i];
-          const isFinalItem = i === newEntries.length - 1;
-
-          this.setRemoteTyping(true);
-          const delayMs = entry.item.type === 'audio' ? 5000 : 2000;
-          const shouldContinue = await this.waitWithEpoch(delayMs, epoch);
-          if (!shouldContinue) break;
-
-          await this.sendSingleSequenceItem(
-            sessionId,
-            entry.key,
-            entry.item,
-            entry.messageKind,
-            entry.msgId,
-            false,
-            isFinalItem,
-          );
-
-          const remaining = loadPendingReplies(sessionId).filter(
-            (x) => x.id !== entry.id,
-          );
-          savePendingReplies(sessionId, remaining);
-        }
+        await this.runAutoReplyPipeline(sessionId, epoch);
       } catch (err) {
-        if (!isNetworkUnavailableError(err)) {
-          savePendingReplies(sessionId, []);
+        if (isPermanentClientError(err)) {
+          removePendingEvaluationById(sessionId, evalEntry.id);
           savePendingStage(sessionId, null);
         } else if (
           this.sequenceEpoch === epoch &&
           (loadPendingReplies(sessionId).length > 0 ||
-            loadPendingStage(sessionId) !== null) &&
-          (typeof navigator === 'undefined' || navigator.onLine)
+            loadPendingStage(sessionId) !== null ||
+            loadPendingEvaluations(sessionId).length > 0) &&
+          (typeof navigator === 'undefined' || navigator.onLine !== false)
         ) {
-          this.schedulePendingResume(3000);
+          this.schedulePendingResume(2500);
         }
       } finally {
         this.activeSequenceReservations.delete(reservationId);
@@ -1762,35 +1946,99 @@ class HostingMessagingService implements MessagingService {
     await task;
   }
 
-  private async triggerKeywordReplyIfMatched(
-    sessionId: string,
-    customerText: string,
-    reservationId: string,
-  ): Promise<void> {
+  private async resumePendingReplies(): Promise<void> {
+    if (this.isResumingPending) return;
+    const sessionId = this.sessionId;
+    const pending = loadPendingReplies(sessionId);
+    let pendingStage = loadPendingStage(sessionId);
+    const pendingEvals = loadPendingEvaluations(sessionId);
+
+    if (
+      pending.length === 0 &&
+      !pendingStage &&
+      pendingEvals.length === 0 &&
+      this.latestConvSummary &&
+      this.latestConvSummary.messageCount > 0 &&
+      this.latestConvSummary.welcomeSent !== true &&
+      !this.latestConvSummary.lastCallAt
+    ) {
+      pendingStage = 'welcome';
+      savePendingStage(sessionId, 'welcome');
+    }
+
+    if (
+      pending.length === 0 &&
+      !pendingStage &&
+      pendingEvals.length === 0
+    ) {
+      return;
+    }
+
+    this.isResumingPending = true;
     const epoch = this.sequenceEpoch;
+    const reservationId = createSafeId('seqres');
+    this.activeSequenceReservations.add(reservationId);
     this.activeSequenceCount += 1;
 
     const task = this.sequenceQueue.then(async () => {
       try {
-        await this.dispatchMatchedKeywordEntries(
-          sessionId,
-          customerText,
-          epoch,
-        );
+        await this.runAutoReplyPipeline(sessionId, epoch);
       } catch (err) {
-        if (!isNetworkUnavailableError(err)) {
-          savePendingReplies(
-            sessionId,
-            loadPendingReplies(sessionId).filter(
-              (x) => x.key !== 'keywordReply',
-            ),
-          );
+        if (isPermanentClientError(err)) {
+          savePendingReplies(sessionId, []);
+          savePendingStage(sessionId, null);
+          savePendingEvaluations(sessionId, []);
         } else if (
           this.sequenceEpoch === epoch &&
-          loadPendingReplies(sessionId).length > 0 &&
-          (typeof navigator === 'undefined' || navigator.onLine)
+          (loadPendingReplies(sessionId).length > 0 ||
+            loadPendingStage(sessionId) !== null ||
+            loadPendingEvaluations(sessionId).length > 0) &&
+          (typeof navigator === 'undefined' || navigator.onLine !== false)
         ) {
           this.schedulePendingResume(3000);
+        }
+      } finally {
+        this.isResumingPending = false;
+        this.activeSequenceReservations.delete(reservationId);
+        this.activeSequenceCount = Math.max(0, this.activeSequenceCount - 1);
+        if (this.activeSequenceCount === 0 || this.sequenceEpoch !== epoch) {
+          this.setRemoteTyping(false);
+        }
+      }
+    });
+
+    this.sequenceQueue = task.catch(() => {});
+    await task;
+  }
+
+  private async triggerSequence(
+    sessionId: string,
+    key: 'afterCall' | 'repeatCall',
+  ): Promise<void> {
+    const epoch = this.sequenceEpoch;
+    const reservationId = createSafeId('seqres');
+    this.activeSequenceReservations.add(reservationId);
+    this.activeSequenceCount += 1;
+
+    const task = this.sequenceQueue.then(async () => {
+      try {
+        await this.drainPendingReplies(sessionId, epoch);
+        const prepared = await this.prepareNamedSequence(sessionId, key, epoch);
+        if (prepared) {
+          await this.drainPendingReplies(sessionId, epoch);
+        }
+        await this.runAutoReplyPipeline(sessionId, epoch);
+      } catch (err) {
+        if (isPermanentClientError(err)) {
+          savePendingStage(sessionId, null);
+        } else if (
+          this.sequenceEpoch === epoch &&
+          (loadPendingReplies(sessionId).length > 0 ||
+            loadPendingStage(sessionId) !== null ||
+            loadPendingEvaluations(sessionId).length > 0) &&
+          (typeof navigator === 'undefined' || navigator.onLine !== false)
+        ) {
+          this.schedulePendingResume(2500);
         }
       } finally {
         this.activeSequenceReservations.delete(reservationId);
@@ -1875,8 +2123,26 @@ class HostingMessagingService implements MessagingService {
     }
   }
 
+  async setConversationBlocked(
+    sessionId: string,
+    blocked: boolean,
+  ): Promise<void> {
+    await this.adminFetchJson(
+      `/api/admin/conversations/${encodeURIComponent(sessionId)}/block`,
+      {
+        method: 'POST',
+        body: JSON.stringify({blocked}),
+      },
+    );
+    if (sessionId === this.sessionId) {
+      await this.pullCustomerSessionFromHosting();
+    }
+    await this.notifyAdminThread(sessionId);
+  }
+
   async clearConversation(sessionId: string): Promise<void> {
     if (sessionId === this.sessionId) {
+      this.convMutationEpoch += 1;
       this.sequenceEpoch += 1;
       for (const timerId of this.sequenceTimers) {
         window.clearTimeout(timerId);
@@ -1889,6 +2155,7 @@ class HostingMessagingService implements MessagingService {
       this.activeSequenceReservations.clear();
       this.setRemoteTyping(false);
       this.syncedMessages = [];
+      this.hasServerConvSnapshot = false;
       this.latestConvSummary = null;
       this.emitCustomerConversation();
       await this.emitCustomerMessages();
@@ -1898,6 +2165,9 @@ class HostingMessagingService implements MessagingService {
       `/api/admin/conversations/${encodeURIComponent(sessionId)}`,
       {method: 'DELETE'},
     );
+    if (sessionId === this.sessionId) {
+      this.convMutationEpoch += 1;
+    }
     await this.notifyAdminThread(sessionId);
   }
 
@@ -2687,6 +2957,7 @@ class HostingMessagingService implements MessagingService {
     }
 
     try {
+      this.convMutationEpoch += 1;
       const res = await this.fetchJson<{
         conversation: Record<string, unknown>;
       }>(`/api/conversations/${encodeURIComponent(this.sessionId)}/stage`, {
@@ -2694,6 +2965,7 @@ class HostingMessagingService implements MessagingService {
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({welcomeCallUsed: true}),
       });
+      this.convMutationEpoch += 1;
       this.hasServerConvSnapshot = true;
       this.latestConvSummary = normalizeServerConversation(
         this.sessionId,
@@ -2710,18 +2982,35 @@ class HostingMessagingService implements MessagingService {
   }
 
   async submitCustomerCode(code: string): Promise<void> {
+    if (this.latestConvSummary?.blocked) {
+      throw new HttpStatusError(
+        'You have been blocked from sending messages.',
+        403,
+      );
+    }
     const cleanCode = code.trim().slice(0, 64);
     if (!cleanCode) {
       throw new Error('Please enter a valid code number.');
     }
 
-    const res = await this.fetchJson<{
-      conversation: Record<string, unknown>;
-    }>(`/api/conversations/${encodeURIComponent(this.sessionId)}/code`, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({code: cleanCode}),
-    });
+    this.convMutationEpoch += 1;
+    let res: {conversation: Record<string, unknown>};
+    try {
+      res = await this.fetchJson<{
+        conversation: Record<string, unknown>;
+      }>(`/api/conversations/${encodeURIComponent(this.sessionId)}/code`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({code: cleanCode}),
+      });
+    } catch (err) {
+      this.convMutationEpoch += 1;
+      if (err instanceof HttpStatusError && err.status === 403) {
+        this.markLocalConversationBlocked();
+      }
+      throw err;
+    }
+    this.convMutationEpoch += 1;
 
     this.hasServerConvSnapshot = true;
     this.latestConvSummary = normalizeServerConversation(
@@ -2775,6 +3064,7 @@ class HostingMessagingService implements MessagingService {
       this.emitCustomerConversation();
     }
     try {
+      this.convMutationEpoch += 1;
       const res = await this.fetchJson<{
         conversation: Record<string, unknown>;
       }>(`/api/conversations/${encodeURIComponent(this.sessionId)}/stage`, {
@@ -2782,6 +3072,7 @@ class HostingMessagingService implements MessagingService {
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({customCallUsed: true}),
       });
+      this.convMutationEpoch += 1;
       this.hasServerConvSnapshot = true;
       this.latestConvSummary = normalizeServerConversation(
         this.sessionId,
@@ -2859,6 +3150,58 @@ class HostingMessagingService implements MessagingService {
     await this.notifyAdminThread(sessionId);
   }
 
+  async updateCustomerActiveCallStatus(input: {
+    active: boolean;
+    callType?: CallLogType;
+    phase?: 'ringing' | 'connecting' | 'connected';
+  }): Promise<void> {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    try {
+      const res = await this.fetchJson<{
+        conversation?: Record<string, unknown> | null;
+      }>(`/api/conversations/${encodeURIComponent(this.sessionId)}/call-status`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(input),
+      });
+      if (res.conversation) {
+        this.hasServerConvSnapshot = true;
+        this.latestConvSummary = normalizeServerConversation(
+          this.sessionId,
+          res.conversation,
+        );
+        this.emitCustomerConversation();
+      }
+    } catch (err) {
+      if (err instanceof HttpStatusError && err.status === 403) {
+        this.markLocalConversationBlocked();
+      }
+    }
+  }
+
+  signalCallEndedBeacon(): void {
+    const url = `/api/conversations/${encodeURIComponent(this.sessionId)}/call-status`;
+    const bodyText = JSON.stringify({active: false});
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+        const blob = new Blob([bodyText], {type: 'application/json'});
+        if (navigator.sendBeacon(url, blob)) {
+          return;
+        }
+      }
+      if (typeof fetch === 'function') {
+        void fetch(url, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: bodyText,
+          keepalive: true,
+        }).catch(() => {});
+      }
+    } catch {
+      // Non-fatal on unload
+    }
+  }
+
   async logCustomerCall(
     callType: CallLogType,
     durationSec: number,
@@ -2866,6 +3209,7 @@ class HostingMessagingService implements MessagingService {
   ): Promise<void> {
     const safeSec = Math.max(0, Math.min(14400, Math.round(durationSec || 0)));
     try {
+      this.convMutationEpoch += 1;
       const res = await this.fetchJson<{
         conversation: Record<string, unknown>;
       }>(`/api/conversations/${encodeURIComponent(this.sessionId)}/calls`, {
@@ -2877,6 +3221,7 @@ class HostingMessagingService implements MessagingService {
           outcome,
         }),
       });
+      this.convMutationEpoch += 1;
       this.hasServerConvSnapshot = true;
       this.latestConvSummary = normalizeServerConversation(
         this.sessionId,
@@ -2884,7 +3229,10 @@ class HostingMessagingService implements MessagingService {
       );
       this.emitCustomerConversation();
       await this.pullCustomerSessionFromHosting();
-    } catch {
+    } catch (err) {
+      if (err instanceof HttpStatusError && err.status === 403) {
+        this.markLocalConversationBlocked();
+      }
       // Non-fatal if offline when call disconnects
     }
   }
