@@ -2750,7 +2750,9 @@ class HostingMessagingService implements MessagingService {
       const videoFileName = conv.customCallVideoFileName || 'Video';
 
       const videoUrl =
-        (await resolveVideoUrlFast(videoId).catch(() => null)) ?? undefined;
+        (await resolveVideoUrlFast(videoId, {prefetchInBackground: false}).catch(
+          () => null,
+        )) ?? undefined;
 
       return {
         videoId,

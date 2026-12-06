@@ -21,6 +21,11 @@
   RewriteCond %{HTTP:Authorization} ^(.*)
   RewriteRule .* - [E=HTTP_AUTHORIZATION:%1]
 
+  # Prevent Apache mod_deflate from buffering or altering binary media Range streams
+  <IfModule mod_setenvif.c>
+    SetEnvIfNoCase Request_URI "^/api/media/" no-gzip dont-vary
+  </IfModule>
+
   # Block direct public access to hosting storage data and git metadata
   RewriteRule ^api/data(/.*)?$ - [F,L]
   RewriteRule (^|/)\.git - [F,L]

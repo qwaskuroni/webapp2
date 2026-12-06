@@ -1204,6 +1204,18 @@ function serveMediaFile(string $mediaId, bool $isHead): void
         sendJson(404, ['error' => 'Media file not found.']);
     }
 
+    if (function_exists('session_status') && session_status() === PHP_SESSION_ACTIVE) {
+        @session_write_close();
+    }
+    @ini_set('zlib.output_compression', 'Off');
+    @ini_set('output_buffering', 'Off');
+    if (function_exists('apache_setenv')) {
+        @apache_setenv('no-gzip', '1');
+    }
+    while (ob_get_level() > 0) {
+        @ob_end_clean();
+    }
+
     $meta = readJsonFile(MEDIA_DIR . '/' . $mediaId . '.meta.json', []);
     $mimeType = is_string($meta['mimeType'] ?? null) && $meta['mimeType'] !== ''
         ? $meta['mimeType']
@@ -1213,6 +1225,8 @@ function serveMediaFile(string $mediaId, bool $isHead): void
     header('Accept-Ranges: bytes');
     header('Content-Type: ' . $mimeType);
     header('Cache-Control: public, max-age=31536000, immutable');
+    header('X-Accel-Buffering: no');
+    header('Content-Encoding: identity');
 
     if ($fileSize === 0) {
         header('Content-Length: 0');
@@ -1269,6 +1283,10 @@ function serveMediaFile(string $mediaId, bool $isHead): void
             break;
         }
         echo $buf;
+        if (ob_get_level() > 0) {
+            @ob_flush();
+        }
+        flush();
         $remaining -= strlen($buf);
     }
     fclose($fp);

@@ -1192,6 +1192,7 @@ async function startServer(): Promise<void> {
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Content-Type', mimeType);
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.setHeader('X-Accel-Buffering', 'no');
 
     if (fileSize === 0) {
       res.setHeader('Content-Length', '0');
@@ -1235,6 +1236,11 @@ async function startServer(): Promise<void> {
     }
 
     const stream = fsSync.createReadStream(filePath, {start, end});
+    res.on('close', () => {
+      if (!stream.destroyed) {
+        stream.destroy();
+      }
+    });
     stream.on('error', () => {
       if (!res.headersSent) res.status(500).end();
       else res.destroy();

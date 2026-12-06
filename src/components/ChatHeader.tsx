@@ -18,6 +18,7 @@ import {AnimatePresence, motion} from 'motion/react';
 import {
   prefetchVideoForInstantPlayback,
   resolveVideoUrlFast,
+  setLiveVideoCallPriority,
 } from '../services/firebaseMedia';
 import {getMessagingService} from '../services/messagingService';
 import type {
@@ -100,6 +101,8 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   const cameraOpTokenRef = useRef<number>(0);
   const cameraFacingModeRef = useRef<'user' | 'environment'>('user');
   const isLocalCameraOffRef = useRef<boolean>(false);
+  const prewarmedTokenRef = useRef<number>(-1);
+  const videoFrameCleanupRef = useRef<(() => void) | null>(null);
   const prefetchedVideoUrlsRef = useRef<Record<string, string>>({});
 
   const displayName = brandProfile.displayName.trim() || 'Messages';
@@ -160,6 +163,12 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
 
   const stopCallResources = useCallback(() => {
     callSessionTokenRef.current += 1;
+    prewarmedTokenRef.current = -1;
+    setLiveVideoCallPriority(false);
+    if (videoFrameCleanupRef.current) {
+      videoFrameCleanupRef.current();
+      videoFrameCleanupRef.current = null;
+    }
     stopRingtone();
     if (phaseTimeoutRef.current !== null) {
       window.clearTimeout(phaseTimeoutRef.current);
@@ -494,11 +503,131 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
     }
   }, [activeCall, hasLocalCamera]);
 
+  const prewarmRemoteVideoDecoder = useCallback(
+    (el: HTMLVideoElement | null) => {
+      if (!el || callPhaseRef.current !== 'ringing') return;
+      const token = callSessionTokenRef.current;
+      if (prewarmedTokenRef.current === token) return;
+      if (!el.getAttribute('src') || el.readyState < 2) return;
+
+      prewarmedTokenRef.current = token;
+      el.muted = true;
+      el.playsInline = true;
+      void el
+        .play()
+        .then(() => {
+          if (
+            callSessionTokenRef.current === token &&
+            callPhaseRef.current === 'ringing'
+          ) {
+            el.pause();
+            if (el.currentTime > 0.05) {
+              el.currentTime = 0;
+            }
+          }
+        })
+        .catch(() => {
+          // Ignore autoplay restrictions during silent prewarm
+        });
+    },
+    [],
+  );
+
+  const armRealPaintedFrameGate = useCallback(
+    (el: HTMLVideoElement, token: number) => {
+      if (videoFrameCleanupRef.current) {
+        videoFrameCleanupRef.current();
+        videoFrameCleanupRef.current = null;
+      }
+
+      const tryMarkPainted = (): boolean => {
+        if (
+          callSessionTokenRef.current !== token ||
+          callPhaseRef.current !== 'connected'
+        ) {
+          return false;
+        }
+        if (el.readyState >= 2 && el.videoWidth > 0 && el.videoHeight > 0) {
+          setIsRemoteVideoFrameReady(true);
+          cleanup();
+          return true;
+        }
+        return false;
+      };
+
+      type VideoWithRVFC = HTMLVideoElement & {
+        requestVideoFrameCallback?: (cb: () => void) => number;
+        cancelVideoFrameCallback?: (handle: number) => void;
+      };
+
+      const vEl = el as VideoWithRVFC;
+      let rvfcHandle: number | null = null;
+
+      const onFrameSignal = () => {
+        if (el.readyState >= 2 && el.videoWidth > 0 && el.currentTime > 0) {
+          void tryMarkPainted();
+        }
+      };
+
+      const onReadyFallback = () => {
+        if (el.readyState >= 3 && el.videoWidth > 0 && !el.paused) {
+          void tryMarkPainted();
+        }
+      };
+
+      const cleanup = () => {
+        if (
+          rvfcHandle !== null &&
+          typeof vEl.cancelVideoFrameCallback === 'function'
+        ) {
+          try {
+            vEl.cancelVideoFrameCallback(rvfcHandle);
+          } catch {
+            // Ignore cleanup failure
+          }
+          rvfcHandle = null;
+        }
+        el.removeEventListener('timeupdate', onFrameSignal);
+        el.removeEventListener('canplaythrough', onReadyFallback);
+        el.removeEventListener('playing', onReadyFallback);
+      };
+
+      videoFrameCleanupRef.current = cleanup;
+
+      if (typeof vEl.requestVideoFrameCallback === 'function') {
+        rvfcHandle = vEl.requestVideoFrameCallback(() => {
+          rvfcHandle = null;
+          if (!tryMarkPainted()) {
+            // Re-arm once if first callback fired before dimensions/phase settled
+            if (
+              callSessionTokenRef.current === token &&
+              typeof vEl.requestVideoFrameCallback === 'function'
+            ) {
+              rvfcHandle = vEl.requestVideoFrameCallback(() => {
+                rvfcHandle = null;
+                void tryMarkPainted();
+              });
+            }
+          }
+        });
+      }
+
+      el.addEventListener('timeupdate', onFrameSignal);
+      el.addEventListener('canplaythrough', onReadyFallback);
+      el.addEventListener('playing', onReadyFallback);
+    },
+    [],
+  );
+
   const waitForFirstVideoFrame = useCallback(
-    (token: number, maxWaitMs = 4500): Promise<void> => {
+    (token: number, maxWaitMs = 15000): Promise<void> => {
       return new Promise((resolve) => {
         const el = remoteVideoRef.current;
-        if (!el || !el.getAttribute('src') || el.readyState >= 2) {
+        if (
+          !el ||
+          !el.getAttribute('src') ||
+          (el.readyState >= 2 && el.videoWidth > 0)
+        ) {
           resolve();
           return;
         }
@@ -506,18 +635,25 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
         const finish = () => {
           if (settled) return;
           settled = true;
-          el.removeEventListener('loadeddata', finish);
-          el.removeEventListener('canplay', finish);
+          el.removeEventListener('loadeddata', checkReady);
+          el.removeEventListener('canplay', checkReady);
+          el.removeEventListener('canplaythrough', checkReady);
           el.removeEventListener('error', finish);
           window.clearTimeout(timeoutId);
           resolve();
+        };
+        const checkReady = () => {
+          if (el.readyState >= 2 && el.videoWidth > 0) {
+            finish();
+          }
         };
         const timeoutId = window.setTimeout(() => {
           finish();
         }, maxWaitMs);
 
-        el.addEventListener('loadeddata', finish);
-        el.addEventListener('canplay', finish);
+        el.addEventListener('loadeddata', checkReady);
+        el.addEventListener('canplay', checkReady);
+        el.addEventListener('canplaythrough', checkReady);
         el.addEventListener('error', finish);
 
         if (callSessionTokenRef.current !== token) {
@@ -557,11 +693,11 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
             hasVideoSource &&
             remoteEl &&
             remoteEl.getAttribute('src') &&
-            remoteEl.readyState < 2
+            (remoteEl.readyState < 2 || remoteEl.videoWidth === 0)
           ) {
             setCallPhase('connecting');
             callPhaseRef.current = 'connecting';
-            await waitForFirstVideoFrame(token, 4500);
+            await waitForFirstVideoFrame(token, 15000);
             if (callSessionTokenRef.current !== token) return;
           }
 
@@ -576,21 +712,16 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
             if (activeRemoteEl.currentTime > 0.15) {
               activeRemoteEl.currentTime = 0;
             }
+            armRealPaintedFrameGate(activeRemoteEl, token);
             activeRemoteEl.muted = !isSpeakerOnRef.current;
             try {
               await activeRemoteEl.play();
-              if (callSessionTokenRef.current === token) {
-                setIsRemoteVideoFrameReady(true);
-              }
             } catch {
               activeRemoteEl.muted = true;
               setIsSpeakerOn(false);
               isSpeakerOnRef.current = false;
               try {
                 await activeRemoteEl.play();
-                if (callSessionTokenRef.current === token) {
-                  setIsRemoteVideoFrameReady(true);
-                }
               } catch {
                 // Keep avatar visible if playback cannot start
               }
@@ -611,13 +742,14 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
         })();
       }, ringMs);
     },
-    [stopRingtone, waitForFirstVideoFrame],
+    [armRealPaintedFrameGate, stopRingtone, waitForFirstVideoFrame],
   );
 
   const startVideoCall = useCallback(async () => {
     if (activeCall) return;
 
     stopCallResources();
+    setLiveVideoCallPriority(true);
     followUpSentRef.current = false;
     const token = callSessionTokenRef.current;
 
@@ -652,7 +784,9 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
       startLocalCameraPreview();
 
       if (!immediateUrl && customCall.videoId) {
-        void resolveVideoUrlFast(customCall.videoId).then((resolved) => {
+        void resolveVideoUrlFast(customCall.videoId, {
+          prefetchInBackground: false,
+        }).then((resolved) => {
           if (callSessionTokenRef.current === token && resolved) {
             setRemoteVideoUrl(resolved);
           }
@@ -744,7 +878,9 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
     startLocalCameraPreview();
 
     if (effectiveCallConfig.enabled && effectiveCallConfig.videoId && !cachedImmediateUrl) {
-      void resolveVideoUrlFast(effectiveCallConfig.videoId).then((resolved) => {
+      void resolveVideoUrlFast(effectiveCallConfig.videoId, {
+        prefetchInBackground: false,
+      }).then((resolved) => {
         if (callSessionTokenRef.current === token && resolved) {
           setRemoteVideoUrl(resolved);
         }
@@ -1117,15 +1253,13 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
                       playsInline
                       loop
                       preload="auto"
-                      onLoadedData={() => {
-                        if (callPhase === 'connected') {
-                          setIsRemoteVideoFrameReady(true);
-                        }
+                      onLoadedData={(e) => {
+                        prewarmRemoteVideoDecoder(e.currentTarget);
                       }}
-                      onPlaying={() => {
-                        setIsRemoteVideoFrameReady(true);
+                      onCanPlay={(e) => {
+                        prewarmRemoteVideoDecoder(e.currentTarget);
                       }}
-                      className={`w-full h-full object-cover transition-opacity duration-200 ${
+                      className={`w-full h-full object-cover transition-opacity duration-150 ${
                         callPhase === 'connected' && isRemoteVideoFrameReady
                           ? 'opacity-100'
                           : 'opacity-0'

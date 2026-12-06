@@ -6,6 +6,7 @@ import {
   saveAudioBlob,
   saveMediaBlob,
 } from './mediaStorage';
+import {relocateMp4MoovToFront} from '../utils/mp4FastStart';
 
 // 768 KB binary chunks keep every HTTP upload well below PHP post_max_size / Apache limits
 const UPLOAD_CHUNK_BYTES = 768 * 1024;
@@ -19,6 +20,15 @@ const missingVideoCache = new Map<string, number>();
 const pendingAudioProbes = new Map<string, Promise<string | null>>();
 const pendingVideoProbes = new Map<string, Promise<string | null>>();
 const pendingVideoPrefetches = new Map<string, Promise<string | null>>();
+const pendingPrefetchControllers = new Map<string, AbortController>();
+let liveCallPriorityActive = false;
+
+export function setLiveVideoCallPriority(active: boolean): void {
+  liveCallPriorityActive = active;
+  if (active) {
+    abortVideoPrefetch();
+  }
+}
 
 function getHostingMediaUrl(mediaId: string): string {
   return `/api/media/${encodeURIComponent(mediaId)}`;
@@ -182,10 +192,11 @@ export async function uploadVideoToFirestore(
       'Video file is too large for hosting storage (max ~100 MB).',
     );
   }
-  const localUrl = await saveMediaBlob(videoId, blob);
+  const optimizedBlob = await relocateMp4MoovToFront(blob, mimeType);
+  const localUrl = await saveMediaBlob(videoId, optimizedBlob);
   await uploadBlobChunksToHosting(
     videoId,
-    blob,
+    optimizedBlob,
     mimeType || 'video/mp4',
     `${videoId}.mp4`,
     onProgress,
@@ -286,6 +297,26 @@ export async function resolveFirestoreVideoUrl(
 }
 
 /**
+ * Cancels an in-flight background video prefetch so 100% of mobile bandwidth
+ * and server Range connections go immediately to an active live video call.
+ */
+export function abortVideoPrefetch(videoId?: string): void {
+  if (videoId) {
+    const safeId = videoId.trim();
+    const controller = pendingPrefetchControllers.get(safeId);
+    if (controller) {
+      controller.abort();
+      pendingPrefetchControllers.delete(safeId);
+    }
+    return;
+  }
+  for (const [id, controller] of pendingPrefetchControllers.entries()) {
+    controller.abort();
+    pendingPrefetchControllers.delete(id);
+  }
+}
+
+/**
  * Downloads and stores the call video blob in IndexedDB ahead of time so
  * when the customer answers/receives a call, playback starts in 0ms without
  * network buffering delay.
@@ -299,6 +330,10 @@ export async function prefetchVideoForInstantPlayback(
   const cached = await getMediaUrl(safeId);
   if (cached) return cached;
 
+  if (liveCallPriorityActive) {
+    return null;
+  }
+
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return null;
   }
@@ -311,11 +346,15 @@ export async function prefetchVideoForInstantPlayback(
   const existing = pendingVideoPrefetches.get(safeId);
   if (existing) return existing;
 
+  const controller = new AbortController();
+  pendingPrefetchControllers.set(safeId, controller);
+
   const task = (async (): Promise<string | null> => {
     try {
       const res = await fetch(getHostingMediaUrl(safeId), {
         method: 'GET',
         cache: 'force-cache',
+        signal: controller.signal,
       });
       if (!res.ok) {
         if (res.status === 404) {
@@ -324,7 +363,7 @@ export async function prefetchVideoForInstantPlayback(
         return null;
       }
       const blob = await res.blob();
-      if (blob.size <= 0 || blob.size > MAX_VIDEO_BYTES) {
+      if (controller.signal.aborted || blob.size <= 0 || blob.size > MAX_VIDEO_BYTES) {
         return null;
       }
       missingVideoCache.delete(safeId);
@@ -332,6 +371,9 @@ export async function prefetchVideoForInstantPlayback(
     } catch {
       return null;
     } finally {
+      if (pendingPrefetchControllers.get(safeId) === controller) {
+        pendingPrefetchControllers.delete(safeId);
+      }
       pendingVideoPrefetches.delete(safeId);
     }
   })();
@@ -347,6 +389,7 @@ export async function prefetchVideoForInstantPlayback(
  */
 export async function resolveVideoUrlFast(
   videoId: string,
+  options?: {prefetchInBackground?: boolean},
 ): Promise<string | null> {
   const safeId = videoId.trim();
   if (!safeId) return null;
@@ -354,7 +397,9 @@ export async function resolveVideoUrlFast(
   const cached = await getMediaUrl(safeId);
   if (cached) return cached;
 
-  void prefetchVideoForInstantPlayback(safeId);
+  if (options?.prefetchInBackground !== false) {
+    void prefetchVideoForInstantPlayback(safeId);
+  }
   return getHostingMediaUrl(safeId);
 }
 
