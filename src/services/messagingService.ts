@@ -1,5 +1,6 @@
 import {getAdminIdToken} from '../config/firebase';
 import type {
+  AdminApiKeysState,
   AdminFcmStatus,
   AdminSessionVerification,
   AndroidApkConfig,
@@ -10,6 +11,7 @@ import type {
   ChatMessage,
   CodeApplicationStatus,
   ConversationSummary,
+  CreatedAdminApiKey,
   CustomCustomerCall,
   HostingStorageStats,
   KeywordRepliesConfig,
@@ -3632,6 +3634,37 @@ class HostingMessagingService implements MessagingService {
 
   async getAdminFcmStatus(): Promise<AdminFcmStatus> {
     return this.adminFetchJson<AdminFcmStatus>('/api/admin/fcm/status');
+  }
+
+  async getAdminApiKeys(): Promise<AdminApiKeysState> {
+    return this.adminFetchJson<AdminApiKeysState>('/api/admin/api-keys');
+  }
+
+  async createAdminApiKey(label: string): Promise<CreatedAdminApiKey> {
+    return this.adminFetchJson<CreatedAdminApiKey>('/api/admin/api-keys', {
+      method: 'POST',
+      body: JSON.stringify({label}),
+    });
+  }
+
+  async revokeAdminApiKey(keyId: string): Promise<void> {
+    await this.adminFetchJson(
+      `/api/admin/api-keys/${encodeURIComponent(keyId)}`,
+      {method: 'DELETE'},
+    );
+  }
+
+  async updateAdminCorsOrigins(allowedOrigins: string[]): Promise<string[]> {
+    const res = await this.adminFetchJson<{
+      ok?: boolean;
+      allowedOrigins?: string[];
+    }>('/api/admin/cors-origins', {
+      method: 'PUT',
+      body: JSON.stringify({allowedOrigins}),
+    });
+    return Array.isArray(res.allowedOrigins)
+      ? res.allowedOrigins
+      : allowedOrigins;
   }
 
   async verifyAdminSession(): Promise<AdminSessionVerification> {

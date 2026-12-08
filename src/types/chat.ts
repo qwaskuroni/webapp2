@@ -89,7 +89,29 @@ export interface AdminFcmStatus {
   };
   nodeRuntime?: boolean;
   registeredDevicesCount: number;
+  registeredAdminDevicesCount?: number;
   linkedConversationsCount: number;
+}
+
+export interface AdminApiKeyInfo {
+  id: string;
+  label: string;
+  keyPrefix: string;
+  createdAt: number;
+  lastUsedAt?: number;
+  createdByEmail: string;
+}
+
+export interface CreatedAdminApiKey {
+  ok: boolean;
+  rawKey: string;
+  key: AdminApiKeyInfo;
+}
+
+export interface AdminApiKeysState {
+  keys: AdminApiKeyInfo[];
+  allowedOrigins: string[];
+  serverOrigin: string;
 }
 
 export interface CustomCustomerCall {
@@ -355,6 +377,10 @@ export interface MessagingService {
     config: KeywordRepliesConfig,
   ): Promise<KeywordRepliesConfig>;
   getAdminFcmStatus(): Promise<AdminFcmStatus>;
+  getAdminApiKeys(): Promise<AdminApiKeysState>;
+  createAdminApiKey(label: string): Promise<CreatedAdminApiKey>;
+  revokeAdminApiKey(keyId: string): Promise<void>;
+  updateAdminCorsOrigins(allowedOrigins: string[]): Promise<string[]>;
   verifyAdminSession(): Promise<AdminSessionVerification>;
   updateAuthorizedAdminEmails(adminEmails: string[]): Promise<string[]>;
 }

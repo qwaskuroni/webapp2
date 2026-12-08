@@ -70,6 +70,7 @@ import {
 } from '../services/mediaStorage';
 import {getMessagingService} from '../services/messagingService';
 import type {
+  AdminApiKeyInfo,
   AdminFcmStatus,
   AndroidApkConfig,
   BrandProfile,
@@ -197,7 +198,28 @@ export const AdminPage: React.FC<AdminPageProps> = ({
   );
   const [fcmStatus, setFcmStatus] = useState<AdminFcmStatus | null>(null);
   const [fcmStatusError, setFcmStatusError] = useState<string | null>(null);
-  const [copiedHelperKey, setCopiedHelperKey] = useState<'domain' | null>(null);
+  const [copiedHelperKey, setCopiedHelperKey] = useState<
+    'domain' | 'baseUrl' | 'rawKey' | null
+  >(null);
+
+  // External Admin App API Keys & CORS state
+  const [adminApiKeys, setAdminApiKeys] = useState<AdminApiKeyInfo[]>([]);
+  const [allowedCorsOrigins, setAllowedCorsOrigins] = useState<string[]>([]);
+  const [serverApiOrigin, setServerApiOrigin] = useState<string>('');
+  const [newApiKeyLabel, setNewApiKeyLabel] = useState('AI Studio Admin App');
+  const [newlyCreatedRawKey, setNewlyCreatedRawKey] = useState<string | null>(
+    null,
+  );
+  const [isCreatingApiKey, setIsCreatingApiKey] = useState(false);
+  const [revokingApiKeyId, setRevokingApiKeyId] = useState<string | null>(null);
+  const [newCorsOriginInput, setNewCorsOriginInput] = useState('');
+  const [isUpdatingCorsOrigins, setIsUpdatingCorsOrigins] = useState(false);
+  const [apiKeyActionError, setApiKeyActionError] = useState<string | null>(
+    null,
+  );
+  const [apiKeyActionSuccess, setApiKeyActionSuccess] = useState<string | null>(
+    null,
+  );
 
   // Navigation & Drawer state
   const [activeSection, setActiveSection] = useState<AdminSection>('overview');
@@ -652,10 +674,12 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     setIsLoadingStorageStats(true);
     setStorageStatsError(null);
     setFcmStatusError(null);
+    setApiKeyActionError(null);
     try {
-      const [statsResult, fcmResult] = await Promise.allSettled([
+      const [statsResult, fcmResult, apiKeysResult] = await Promise.allSettled([
         getMessagingService().getHostingStorageStats(),
         getMessagingService().getAdminFcmStatus(),
+        getMessagingService().getAdminApiKeys(),
       ]);
       if (statsResult.status === 'fulfilled') {
         setStorageStats(statsResult.value);
@@ -673,6 +697,17 @@ export const AdminPage: React.FC<AdminPageProps> = ({
           fcmResult.reason instanceof Error
             ? fcmResult.reason.message
             : 'Failed to load FCM push status.',
+        );
+      }
+      if (apiKeysResult.status === 'fulfilled') {
+        setAdminApiKeys(apiKeysResult.value.keys || []);
+        setAllowedCorsOrigins(apiKeysResult.value.allowedOrigins || []);
+        setServerApiOrigin(apiKeysResult.value.serverOrigin || '');
+      } else {
+        setApiKeyActionError(
+          apiKeysResult.reason instanceof Error
+            ? apiKeysResult.reason.message
+            : 'Failed to load Admin API keys.',
         );
       }
     } finally {
@@ -902,6 +937,9 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     setThreadMessages([]);
     setStorageStats(null);
     setFcmStatus(null);
+    setAdminApiKeys([]);
+    setAllowedCorsOrigins([]);
+    setNewlyCreatedRawKey(null);
   };
 
   const handleAddAuthorizedAdminEmail = async (e: React.FormEvent) => {
@@ -994,15 +1032,110 @@ export const AdminPage: React.FC<AdminPageProps> = ({
     }
   };
 
+  const handleCopyText = async (
+    text: string,
+    key: 'domain' | 'baseUrl' | 'rawKey',
+  ) => {
+    if (!text) return;
+    const copied = copyTextSynchronously(text);
+    if (!copied && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text).catch(() => {});
+    }
+    setCopiedHelperKey(key);
+    window.setTimeout(() => setCopiedHelperKey(null), 2000);
+  };
+
   const handleCopyHostname = async () => {
     const host = typeof window !== 'undefined' ? window.location.hostname : '';
-    if (!host) return;
-    const copied = copyTextSynchronously(host);
-    if (!copied && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(host).catch(() => {});
+    await handleCopyText(host, 'domain');
+  };
+
+  const handleCreateAdminApiKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setApiKeyActionError(null);
+    setApiKeyActionSuccess(null);
+    const label = newApiKeyLabel.trim() || 'Admin Companion App';
+    setIsCreatingApiKey(true);
+    try {
+      const created = await getMessagingService().createAdminApiKey(label);
+      setNewlyCreatedRawKey(created.rawKey);
+      setAdminApiKeys((prev) => [
+        created.key,
+        ...prev.filter((k) => k.id !== created.key.id),
+      ]);
+      setApiKeyActionSuccess(
+        'API Key generated! Copy it now — for security it will not be shown in full again.',
+      );
+    } catch (err) {
+      setApiKeyActionError(
+        err instanceof Error ? err.message : 'Failed to create Admin API Key.',
+      );
+    } finally {
+      setIsCreatingApiKey(false);
     }
-    setCopiedHelperKey('domain');
-    window.setTimeout(() => setCopiedHelperKey(null), 2000);
+  };
+
+  const handleRevokeAdminApiKey = async (keyId: string) => {
+    setApiKeyActionError(null);
+    setApiKeyActionSuccess(null);
+    setRevokingApiKeyId(keyId);
+    try {
+      await getMessagingService().revokeAdminApiKey(keyId);
+      setAdminApiKeys((prev) => prev.filter((k) => k.id !== keyId));
+      setApiKeyActionSuccess('API Key revoked and blocked immediately.');
+      window.setTimeout(() => setApiKeyActionSuccess(null), 3000);
+    } catch (err) {
+      setApiKeyActionError(
+        err instanceof Error ? err.message : 'Failed to revoke Admin API Key.',
+      );
+    } finally {
+      setRevokingApiKeyId(null);
+    }
+  };
+
+  const handleAddCorsOrigin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setApiKeyActionError(null);
+    setApiKeyActionSuccess(null);
+    const candidate = newCorsOriginInput.trim();
+    if (!candidate) return;
+    setIsUpdatingCorsOrigins(true);
+    try {
+      const saved = await getMessagingService().updateAdminCorsOrigins([
+        ...allowedCorsOrigins,
+        candidate,
+      ]);
+      setAllowedCorsOrigins(saved);
+      setNewCorsOriginInput('');
+      setApiKeyActionSuccess('Allowed CORS origin added.');
+      window.setTimeout(() => setApiKeyActionSuccess(null), 3000);
+    } catch (err) {
+      setApiKeyActionError(
+        err instanceof Error ? err.message : 'Failed to update CORS origins.',
+      );
+    } finally {
+      setIsUpdatingCorsOrigins(false);
+    }
+  };
+
+  const handleRemoveCorsOrigin = async (originToRemove: string) => {
+    setApiKeyActionError(null);
+    setApiKeyActionSuccess(null);
+    setIsUpdatingCorsOrigins(true);
+    try {
+      const saved = await getMessagingService().updateAdminCorsOrigins(
+        allowedCorsOrigins.filter((o) => o !== originToRemove),
+      );
+      setAllowedCorsOrigins(saved);
+      setApiKeyActionSuccess('CORS origin removed.');
+      window.setTimeout(() => setApiKeyActionSuccess(null), 3000);
+    } catch (err) {
+      setApiKeyActionError(
+        err instanceof Error ? err.message : 'Failed to update CORS origins.',
+      );
+    } finally {
+      setIsUpdatingCorsOrigins(false);
+    }
   };
 
   const handleRetryFirebaseLoad = async () => {
@@ -5392,7 +5525,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                       </div>
                     ) : (
                       fcmStatus && (
-                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1">
+                        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 pt-1">
                           <div className="rounded-xl bg-[#0E1117] border border-white/[0.07] p-3">
                             <p className="text-[11px] text-[#9CA3AF]">
                               Project ID
@@ -5411,10 +5544,18 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                           </div>
                           <div className="rounded-xl bg-[#0E1117] border border-white/[0.07] p-3">
                             <p className="text-[11px] text-[#9CA3AF]">
-                              Registered Devices
+                              Customer Devices
                             </p>
                             <p className="mt-1 text-base font-semibold text-[#F3F5F8] tabular-nums">
                               {fcmStatus.registeredDevicesCount}
+                            </p>
+                          </div>
+                          <div className="rounded-xl bg-[#0E1117] border border-white/[0.07] p-3">
+                            <p className="text-[11px] text-[#9CA3AF]">
+                              Admin App Devices
+                            </p>
+                            <p className="mt-1 text-base font-semibold text-[#38BDF8] tabular-nums">
+                              {fcmStatus.registeredAdminDevicesCount ?? 0}
                             </p>
                           </div>
                           <div className="rounded-xl bg-[#0E1117] border border-white/[0.07] p-3">
@@ -5427,6 +5568,248 @@ export const AdminPage: React.FC<AdminPageProps> = ({
                           </div>
                         </div>
                       )
+                    )}
+                  </section>
+
+                  {/* External Admin Companion App API Keys & CORS */}
+                  <section className="rounded-2xl bg-[#12151C] border border-white/[0.08] p-4 space-y-4">
+                    <div className="flex items-start gap-3">
+                      <div className="w-9 h-9 rounded-xl bg-amber-500/15 border border-amber-500/25 flex items-center justify-center text-amber-400 shrink-0">
+                        <KeyRound className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <h2 className="text-sm font-semibold text-[#F3F5F8]">
+                          External Admin App &amp; API Keys
+                        </h2>
+                        <p className="mt-1 text-xs text-[#9CA3AF] leading-relaxed">
+                          Generate an API Key to connect a separate Admin
+                          Companion App (built in AI Studio or APK) for full
+                          remote inbox, video call control, blocking, and
+                          instant push notifications.
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* API Base URL */}
+                    <div className="rounded-xl bg-[#0E1117] border border-white/[0.07] p-3 space-y-2">
+                      <p className="text-[11px] font-medium text-[#9CA3AF]">
+                        Server API Base URL (for your Admin App)
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <code className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-[#12151C] border border-white/[0.06] text-xs font-mono text-[#E5E7EB] truncate">
+                          {typeof window !== 'undefined'
+                            ? window.location.origin
+                            : serverApiOrigin}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleCopyText(
+                              typeof window !== 'undefined'
+                                ? window.location.origin
+                                : serverApiOrigin,
+                              'baseUrl',
+                            )
+                          }
+                          className="min-h-[34px] px-3 rounded-lg bg-white/[0.07] hover:bg-white/[0.12] text-xs font-medium text-[#E5E7EB] flex items-center gap-1.5 transition-colors shrink-0"
+                        >
+                          <Copy className="w-3.5 h-3.5 text-[#38BDF8]" />
+                          <span>
+                            {copiedHelperKey === 'baseUrl'
+                              ? 'Copied!'
+                              : 'Copy URL'}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Generate New API Key */}
+                    <form
+                      onSubmit={(e) => void handleCreateAdminApiKey(e)}
+                      className="flex flex-col sm:flex-row gap-2"
+                    >
+                      <input
+                        type="text"
+                        maxLength={64}
+                        value={newApiKeyLabel}
+                        onChange={(e) => setNewApiKeyLabel(e.target.value)}
+                        placeholder="Key label (e.g. My Phone Admin App)"
+                        aria-label="API key label"
+                        className="flex-1 min-h-[42px] rounded-xl bg-[#0E1117] border border-white/[0.08] px-3.5 text-xs sm:text-sm text-[#F3F5F8] placeholder:text-[#6B7280] focus:outline-none focus:border-[#0099FF]/60"
+                      />
+                      <button
+                        type="submit"
+                        disabled={isCreatingApiKey}
+                        className="min-h-[42px] px-4 rounded-xl bg-[#0099FF] hover:bg-[#19A5FF] disabled:opacity-50 text-xs sm:text-sm font-semibold text-white flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <KeyRound className="w-4 h-4" />
+                        <span>
+                          {isCreatingApiKey
+                            ? 'Generating...'
+                            : 'Generate API Key'}
+                        </span>
+                      </button>
+                    </form>
+
+                    {/* One-time Raw Key Reveal */}
+                    {newlyCreatedRawKey && (
+                      <div className="rounded-xl bg-amber-500/[0.12] border border-amber-500/35 p-3.5 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-amber-200">
+                            New Admin API Key (Save this now!)
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setNewlyCreatedRawKey(null)}
+                            className="text-xs text-amber-200/70 hover:text-amber-100"
+                          >
+                            Dismiss
+                          </button>
+                        </div>
+                        <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                          <code className="flex-1 px-3 py-2 rounded-lg bg-[#0B0D11] border border-amber-500/25 text-xs font-mono text-amber-100 break-all">
+                            {newlyCreatedRawKey}
+                          </code>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleCopyText(newlyCreatedRawKey, 'rawKey')
+                            }
+                            className="min-h-[38px] px-3.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-xs font-semibold text-black flex items-center justify-center gap-1.5 transition-colors shrink-0"
+                          >
+                            <Copy className="w-3.5 h-3.5" />
+                            <span>
+                              {copiedHelperKey === 'rawKey'
+                                ? 'Copied!'
+                                : 'Copy Key'}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Active API Keys List */}
+                    <div className="space-y-2">
+                      {adminApiKeys.length === 0 ? (
+                        <p className="text-xs text-[#9CA3AF]">
+                          No Admin API Keys created yet. Generate one above to
+                          connect an external Admin App.
+                        </p>
+                      ) : (
+                        adminApiKeys.map((k) => (
+                          <div
+                            key={k.id}
+                            className="rounded-xl bg-[#0E1117] border border-white/[0.07] px-3 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-xs font-semibold text-[#F3F5F8]">
+                                  {k.label}
+                                </span>
+                                <code className="px-1.5 py-0.5 rounded bg-white/[0.06] text-[11px] font-mono text-[#38BDF8]">
+                                  {k.keyPrefix}
+                                </code>
+                              </div>
+                              <p className="text-[11px] text-[#9CA3AF]">
+                                Created{' '}
+                                {new Date(k.createdAt).toLocaleDateString()}
+                                {k.lastUsedAt
+                                  ? ` · Last used ${formatTime(k.lastUsedAt)}`
+                                  : ' · Not used yet'}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={revokingApiKeyId === k.id}
+                              onClick={() => void handleRevokeAdminApiKey(k.id)}
+                              className="min-h-[34px] px-3 rounded-lg bg-white/[0.05] hover:bg-rose-500/20 disabled:opacity-50 text-xs text-[#9CA3AF] hover:text-rose-300 flex items-center gap-1.5 transition-colors self-start sm:self-center shrink-0"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>
+                                {revokingApiKeyId === k.id
+                                  ? 'Revoking...'
+                                  : 'Revoke'}
+                              </span>
+                            </button>
+                          </div>
+                        ))
+                      )}
+                    </div>
+
+                    {/* Custom CORS Allowed Origins */}
+                    <div className="pt-3 border-t border-white/[0.07] space-y-2.5">
+                      <div>
+                        <p className="text-xs font-semibold text-[#F3F5F8]">
+                          Custom Allowed App Origins (CORS)
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-[#9CA3AF] leading-relaxed">
+                          AI Studio preview links (
+                          <code className="text-[#E5E7EB]">*.run.app</code>) and{' '}
+                          <code className="text-[#E5E7EB]">localhost</code> work
+                          automatically. If you deploy your Admin App to a
+                          custom domain, add its URL below.
+                        </p>
+                      </div>
+
+                      {allowedCorsOrigins.length > 0 && (
+                        <div className="space-y-1.5">
+                          {allowedCorsOrigins.map((origin) => (
+                            <div
+                              key={origin}
+                              className="rounded-lg bg-[#0E1117] border border-white/[0.07] px-3 py-2 flex items-center justify-between gap-2"
+                            >
+                              <code className="text-xs font-mono text-[#E5E7EB] truncate">
+                                {origin}
+                              </code>
+                              <button
+                                type="button"
+                                disabled={isUpdatingCorsOrigins}
+                                onClick={() =>
+                                  void handleRemoveCorsOrigin(origin)
+                                }
+                                className="text-xs text-[#9CA3AF] hover:text-rose-300 px-2 py-1 rounded hover:bg-rose-500/15 transition-colors shrink-0"
+                              >
+                                Remove
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      <form
+                        onSubmit={(e) => void handleAddCorsOrigin(e)}
+                        className="flex flex-col sm:flex-row gap-2"
+                      >
+                        <input
+                          type="url"
+                          value={newCorsOriginInput}
+                          onChange={(e) =>
+                            setNewCorsOriginInput(e.target.value)
+                          }
+                          placeholder="https://my-admin-app.com"
+                          aria-label="Custom allowed origin URL"
+                          className="flex-1 min-h-[40px] rounded-xl bg-[#0E1117] border border-white/[0.08] px-3.5 text-xs text-[#F3F5F8] placeholder:text-[#6B7280] focus:outline-none focus:border-[#0099FF]/60"
+                        />
+                        <button
+                          type="submit"
+                          disabled={isUpdatingCorsOrigins}
+                          className="min-h-[40px] px-3.5 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] disabled:opacity-50 text-xs font-medium text-[#F3F5F8] flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span>Add Origin</span>
+                        </button>
+                      </form>
+                    </div>
+
+                    {apiKeyActionError && (
+                      <div className="rounded-xl bg-rose-500/12 border border-rose-500/25 px-3 py-2 text-xs text-rose-200">
+                        {apiKeyActionError}
+                      </div>
+                    )}
+                    {apiKeyActionSuccess && (
+                      <div className="rounded-xl bg-emerald-500/12 border border-emerald-500/25 px-3 py-2 text-xs text-emerald-200">
+                        {apiKeyActionSuccess}
+                      </div>
                     )}
                   </section>
 

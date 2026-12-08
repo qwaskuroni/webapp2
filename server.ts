@@ -18,12 +18,17 @@ const APPLET_CONFIG_FILE = path.join(__dirname, 'firebase-applet-config.json');
 
 const STORE_DIR = path.join(__dirname, 'data', 'hosting-store');
 const ADMIN_AUTH_FILE = path.join(STORE_DIR, 'admin-auth.json');
+const ADMIN_API_KEYS_FILE = path.join(STORE_DIR, 'admin-api-keys.json');
+const ADMIN_CORS_FILE = path.join(STORE_DIR, 'admin-cors.json');
+const ADMIN_EVENTS_FILE = path.join(STORE_DIR, 'admin-events.json');
+const API_KEY_RATE_LIMIT_FILE = path.join(STORE_DIR, '.api_key_rate_limit.json');
 const APK_CONFIG_FILE = path.join(STORE_DIR, 'apk_config.json');
 const KEYWORD_REPLIES_FILE = path.join(STORE_DIR, 'keyword_replies.json');
 const MEDIA_DIR = path.join(STORE_DIR, 'media');
 const CONV_DIR = path.join(STORE_DIR, 'conversations');
 const SEQ_DIR = path.join(STORE_DIR, 'sequences');
 const DEVICES_DIR = path.join(STORE_DIR, 'devices');
+const ADMIN_DEVICES_DIR = path.join(STORE_DIR, 'admin_devices');
 const SESSION_DEVICES_DIR = path.join(STORE_DIR, 'session_devices');
 const FCM_TOKEN_INDEX_DIR = path.join(STORE_DIR, 'fcm_token_index');
 const FCM_SENT_DIR = path.join(STORE_DIR, 'fcm_sent');
@@ -64,6 +69,7 @@ async function ensureStorageDirs(): Promise<void> {
     fs.mkdir(CONV_DIR, {recursive: true}),
     fs.mkdir(SEQ_DIR, {recursive: true}),
     fs.mkdir(DEVICES_DIR, {recursive: true}),
+    fs.mkdir(ADMIN_DEVICES_DIR, {recursive: true}),
     fs.mkdir(SESSION_DEVICES_DIR, {recursive: true}),
     fs.mkdir(FCM_TOKEN_INDEX_DIR, {recursive: true}),
     fs.mkdir(FCM_SENT_DIR, {recursive: true}),
@@ -131,10 +137,126 @@ async function getFirebaseWebApiKey(): Promise<string> {
   return FALLBACK_FIREBASE_WEB_API_KEY;
 }
 
+interface StoredAdminApiKey {
+  id: string;
+  label: string;
+  keyPrefix: string;
+  keyHash: string;
+  createdAt: number;
+  lastUsedAt?: number;
+  createdByEmail: string;
+}
+
+interface AdminDeviceRecord {
+  deviceId: string;
+  fcmToken: string;
+  platform: 'android' | 'web';
+  deliveryMode: 'hybrid' | 'data_only';
+  appVersion: string;
+  deviceLabel: string;
+  createdAt: number;
+  updatedAt: number;
+  lastSuccessAt?: number;
+  lastError?: string;
+  lastErrorAt?: number;
+}
+
+interface AdminEventRecord {
+  id: string;
+  type: 'customer_message' | 'code_submitted' | 'incoming_call';
+  sessionId: string;
+  customerLabel: string;
+  title: string;
+  body: string;
+  messageId?: string;
+  code?: string;
+  callType?: 'video' | 'audio';
+  createdAt: number;
+}
+
+function getClientIpHash(req: Request): string {
+  const rawIp =
+    (typeof req.headers['x-forwarded-for'] === 'string'
+      ? req.headers['x-forwarded-for'].split(',')[0]
+      : req.ip) || 'unknown';
+  return crypto.createHash('sha256').update(rawIp.trim()).digest('hex');
+}
+
+function normalizeOriginValue(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 256) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const proto = parsed.protocol.toLowerCase();
+    const host = parsed.host.toLowerCase();
+    if (!host) return '';
+    if (proto === 'https:') {
+      return `https://${host}`;
+    }
+    if (proto === 'http:' && (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')) {
+      return `http://${host}`;
+    }
+    if ((proto === 'capacitor:' || proto === 'ionic:') && parsed.hostname === 'localhost') {
+      return `${proto}//${host}`;
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+async function getConfiguredCorsOrigins(): Promise<string[]> {
+  const saved = await readJsonFile<{allowedOrigins?: unknown[]}>(ADMIN_CORS_FILE, {});
+  const out: string[] = [];
+  const seen = new Set<string>();
+  if (Array.isArray(saved.allowedOrigins)) {
+    for (const item of saved.allowedOrigins) {
+      const normalized = normalizeOriginValue(item);
+      if (normalized && !seen.has(normalized)) {
+        seen.add(normalized);
+        out.push(normalized);
+      }
+      if (out.length >= 25) break;
+    }
+  }
+  return out;
+}
+
+async function isOriginAllowedForCors(originHeader: string, req: Request): Promise<string> {
+  const normalized = normalizeOriginValue(originHeader);
+  if (!normalized) return '';
+
+  const reqHost = typeof req.headers.host === 'string' ? req.headers.host.trim().toLowerCase() : '';
+  if (reqHost && (normalized === `https://${reqHost}` || normalized === `http://${reqHost}`)) {
+    return normalized;
+  }
+
+  if (
+    /^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.run\.app$/.test(normalized) ||
+    /^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.usercontent\.goog$/.test(normalized) ||
+    normalized === 'https://aistudio.google.com' ||
+    /^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:web\.app|firebaseapp\.com)$/.test(normalized) ||
+    /^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d{1,5})?$/.test(normalized) ||
+    /^(?:capacitor|ionic):\/\/localhost$/.test(normalized) ||
+    /^https:\/\/localhost(?::\d{1,5})?$/.test(normalized)
+  ) {
+    return normalized;
+  }
+
+  const configured = await getConfiguredCorsOrigins();
+  if (configured.includes(normalized)) {
+    return normalized;
+  }
+  return '';
+}
+
 function extractAdminToken(req: Request): string {
+  const xApiKey = req.headers['x-admin-api-key'];
   const xToken = req.headers['x-admin-token'];
   const authHeader = req.headers.authorization;
   const candidates = [
+    typeof xApiKey === 'string' ? xApiKey : '',
     typeof xToken === 'string' ? xToken : '',
     typeof authHeader === 'string' ? authHeader : '',
   ];
@@ -205,11 +327,94 @@ async function getAppletProjectId(): Promise<string> {
   return 'gen-lang-client-0798809632';
 }
 
+async function isApiKeyRateLimited(req: Request): Promise<boolean> {
+  const ipHash = getClientIpHash(req);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const data = await readJsonFile<Record<string, number[]>>(API_KEY_RATE_LIMIT_FILE, {});
+  const hits = Array.isArray(data[ipHash])
+    ? data[ipHash].filter((ts) => typeof ts === 'number' && nowSec - ts < 60)
+    : [];
+  return hits.length >= 20;
+}
+
+async function recordFailedApiKeyAttempt(req: Request): Promise<void> {
+  const ipHash = getClientIpHash(req);
+  const nowSec = Math.floor(Date.now() / 1000);
+  await withLock('api_key_rate', async () => {
+    const all = await readJsonFile<Record<string, number[]>>(API_KEY_RATE_LIMIT_FILE, {});
+    const cleaned: Record<string, number[]> = {};
+    for (const [k, list] of Object.entries(all)) {
+      if (!Array.isArray(list)) continue;
+      const recent = list.filter((ts) => typeof ts === 'number' && nowSec - ts < 60);
+      if (recent.length > 0) cleaned[k] = recent;
+    }
+    cleaned[ipHash] = [...(cleaned[ipHash] ?? []), nowSec];
+    await writeJsonFile(API_KEY_RATE_LIMIT_FILE, cleaned);
+  });
+}
+
+async function verifyAdminApiKey(req: Request, rawKey: string): Promise<StoredAdminApiKey | null> {
+  if (!/^pza_adm_[a-f0-9]{64}$/.test(rawKey)) {
+    await recordFailedApiKeyAttempt(req);
+    return null;
+  }
+  const candidateHash = crypto.createHash('sha256').update(rawKey).digest('hex');
+  const candidateBuf = Buffer.from(candidateHash, 'utf8');
+  const data = await readJsonFile<{keys?: StoredAdminApiKey[]}>(ADMIN_API_KEYS_FILE, {});
+  const keys = Array.isArray(data.keys) ? data.keys : [];
+  let matched: StoredAdminApiKey | null = null;
+  for (const item of keys) {
+    if (!item || typeof item.keyHash !== 'string' || item.keyHash.length !== 64) {
+      continue;
+    }
+    const storedBuf = Buffer.from(item.keyHash, 'utf8');
+    if (storedBuf.length === candidateBuf.length && crypto.timingSafeEqual(candidateBuf, storedBuf)) {
+      matched = item;
+    }
+  }
+  if (!matched) {
+    await recordFailedApiKeyAttempt(req);
+    return null;
+  }
+
+  const now = Date.now();
+  if (!matched.lastUsedAt || now - matched.lastUsedAt > 60_000) {
+    const matchedId = matched.id;
+    void withLock('admin_api_keys', async () => {
+      const latest = await readJsonFile<{keys?: StoredAdminApiKey[]}>(ADMIN_API_KEYS_FILE, {});
+      const list = Array.isArray(latest.keys) ? latest.keys : [];
+      const target = list.find((k) => k.id === matchedId);
+      if (target) {
+        target.lastUsedAt = now;
+        await writeJsonFile(ADMIN_API_KEYS_FILE, {keys: list});
+      }
+    });
+  }
+
+  return matched;
+}
+
 async function requireAdmin(req: Request, res: Response): Promise<boolean> {
   const token = extractAdminToken(req);
   if (!token) {
-    res.status(401).json({error: 'Missing admin authorization token.'});
+    res.status(401).json({error: 'Missing admin authorization token or API key.'});
     return false;
+  }
+
+  if (token.startsWith('pza_adm_')) {
+    if (await isApiKeyRateLimited(req)) {
+      res.status(429).json({error: 'Too many invalid API key attempts. Please wait a minute.'});
+      return false;
+    }
+    const matchedKey = await verifyAdminApiKey(req, token);
+    if (!matchedKey) {
+      res.status(401).json({error: 'Invalid or revoked Admin API Key.'});
+      return false;
+    }
+    res.locals.adminEmail = matchedKey.createdByEmail || DEFAULT_ADMIN_EMAIL;
+    res.locals.adminAuthMethod = 'api_key';
+    res.locals.adminKeyId = matchedKey.id;
+    return true;
   }
 
   const authorizedEmails = await getAuthorizedAdminEmails();
@@ -222,6 +427,7 @@ async function requireAdmin(req: Request, res: Response): Promise<boolean> {
     authorizedEmails.includes(cached.email.toLowerCase())
   ) {
     res.locals.adminEmail = cached.email.toLowerCase();
+    res.locals.adminAuthMethod = 'google_token';
     return true;
   }
 
@@ -258,6 +464,7 @@ async function requireAdmin(req: Request, res: Response): Promise<boolean> {
     }
     verifiedTokenCache.set(tokenHash, {email, exp: cacheExp});
     res.locals.adminEmail = email;
+    res.locals.adminAuthMethod = 'google_token';
     return true;
   } catch {
     res.status(401).json({error: 'Failed to verify admin Google ID token.'});
@@ -1079,13 +1286,209 @@ async function dispatchAdminReplyPushNotifications(
   }
 }
 
+function adminDeviceFilePath(deviceId: string): string {
+  return path.join(ADMIN_DEVICES_DIR, `${deviceId}.json`);
+}
+
+async function removeStaleAdminDevice(
+  deviceId: string,
+  expectedToken = '',
+): Promise<void> {
+  if (!isValidDeviceId(deviceId)) return;
+  await withLock(`adm_dev_${deviceId}`, async () => {
+    const fp = adminDeviceFilePath(deviceId);
+    const rec = await readJsonFile<AdminDeviceRecord | null>(fp, null);
+    if (!rec) return;
+    if (expectedToken && rec.fcmToken && rec.fcmToken !== expectedToken) return;
+    await fs.unlink(fp).catch(() => {});
+  });
+}
+
+async function recordAndNotifyCustomerEvent(
+  eventInput: Omit<AdminEventRecord, 'id' | 'createdAt'>,
+): Promise<void> {
+  try {
+    const event: AdminEventRecord = {
+      ...eventInput,
+      id: `evt_${crypto.randomBytes(8).toString('hex')}`,
+      createdAt: Date.now(),
+    };
+
+    await withLock('admin_events', async () => {
+      const store = await readJsonFile<{events?: AdminEventRecord[]}>(
+        ADMIN_EVENTS_FILE,
+        {},
+      );
+      const list = Array.isArray(store.events) ? store.events : [];
+      list.push(event);
+      await writeJsonFile(ADMIN_EVENTS_FILE, {
+        events: list.slice(-100),
+      });
+    });
+
+    const entries = await fs.readdir(ADMIN_DEVICES_DIR).catch(() => []);
+    const targets: AdminDeviceRecord[] = [];
+    const seenTokens = new Set<string>();
+    for (const file of entries) {
+      if (!file.endsWith('.json')) continue;
+      const rec = await readJsonFile<AdminDeviceRecord | null>(
+        path.join(ADMIN_DEVICES_DIR, file),
+        null,
+      );
+      if (!rec || !isValidFcmToken(rec.fcmToken || '')) continue;
+      if (seenTokens.has(rec.fcmToken)) continue;
+      seenTokens.add(rec.fcmToken);
+      targets.push(rec);
+    }
+
+    if (targets.length === 0) return;
+    const {credentials: sa} = await loadFirebaseServiceAccount();
+    if (!sa) return;
+
+    let accessToken = await getFcmAccessToken(sa, false);
+    if (!accessToken) return;
+
+    const dataMap: Record<string, string> = {
+      type: event.type,
+      eventId: event.id,
+      sessionId: event.sessionId,
+      customerLabel: event.customerLabel.slice(0, 64),
+      title: event.title.slice(0, 80),
+      body: event.body.slice(0, 240),
+      messageId: event.messageId || '',
+      code: event.code || '',
+      callType: event.callType || '',
+      timestamp: String(event.createdAt),
+      clickAction: 'OPEN_ADMIN_CHAT',
+    };
+
+    let retriedOauth = false;
+    for (const target of targets) {
+      const messagePayload: Record<string, unknown> = {
+        token: target.fcmToken,
+        data: dataMap,
+      };
+
+      if (target.platform === 'web') {
+        messagePayload.notification = {
+          title: event.title.slice(0, 80),
+          body: event.body.slice(0, 240),
+        };
+        messagePayload.webpush = {
+          headers: {Urgency: 'high'},
+          notification: {
+            title: event.title.slice(0, 80),
+            body: event.body.slice(0, 240),
+            icon: '/api/branding/icon.png',
+            badge: '/api/branding/icon.png',
+            tag: `adm_${event.sessionId}`,
+            renotify: true,
+          },
+          fcm_options: {link: '/'},
+        };
+      } else {
+        messagePayload.android = {
+          priority: 'HIGH',
+          ttl: '2419200s',
+          ...(target.deliveryMode !== 'data_only'
+            ? {
+                notification: {
+                  channel_id: 'pingza_admin_alerts',
+                  tag: `adm_${event.sessionId}`,
+                  sound: 'default',
+                  default_vibrate_timings: true,
+                  notification_priority: 'PRIORITY_HIGH',
+                  click_action: 'OPEN_ADMIN_CHAT',
+                },
+              }
+            : {}),
+        };
+        if (target.deliveryMode !== 'data_only') {
+          messagePayload.notification = {
+            title: event.title.slice(0, 80),
+            body: event.body.slice(0, 240),
+          };
+        }
+      }
+
+      let res = await sendSingleFcmV1Message(sa.projectId, accessToken, {
+        message: messagePayload,
+      });
+      if (!res.ok && res.httpCode === 401 && !retriedOauth) {
+        retriedOauth = true;
+        const refreshed = await getFcmAccessToken(sa, true);
+        if (refreshed) {
+          accessToken = refreshed;
+          res = await sendSingleFcmV1Message(sa.projectId, accessToken, {
+            message: messagePayload,
+          });
+        }
+      }
+
+      if (res.ok) {
+        await withLock(`adm_dev_${target.deviceId}`, async () => {
+          const rec = await readJsonFile<AdminDeviceRecord | null>(
+            adminDeviceFilePath(target.deviceId),
+            null,
+          );
+          if (rec && rec.fcmToken === target.fcmToken) {
+            rec.lastSuccessAt = Date.now();
+            delete rec.lastError;
+            delete rec.lastErrorAt;
+            await writeJsonFile(adminDeviceFilePath(target.deviceId), rec);
+          }
+        });
+      } else if (isFcmPermanentTokenError(res.httpCode, res.body)) {
+        await removeStaleAdminDevice(target.deviceId, target.fcmToken);
+      } else {
+        const errObj = (res.body.error ?? {}) as {message?: string};
+        const errMsg = String(errObj.message || `HTTP ${res.httpCode}`).slice(0, 200);
+        await withLock(`adm_dev_${target.deviceId}`, async () => {
+          const rec = await readJsonFile<AdminDeviceRecord | null>(
+            adminDeviceFilePath(target.deviceId),
+            null,
+          );
+          if (rec && rec.fcmToken === target.fcmToken) {
+            rec.lastError = errMsg;
+            rec.lastErrorAt = Date.now();
+            await writeJsonFile(adminDeviceFilePath(target.deviceId), rec);
+          }
+        });
+      }
+    }
+  } catch {
+    // Admin alert failures must never block customer endpoints
+  }
+}
+
 async function startServer(): Promise<void> {
   await ensureStorageDirs();
 
   const app = express();
 
-  app.use('/api', (_req, res, next) => {
+  app.use('/api', async (req, res, next) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+    if (originHeader) {
+      const allowedOrigin = await isOriginAllowedForCors(originHeader, req);
+      if (allowedOrigin) {
+        res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader(
+          'Access-Control-Allow-Methods',
+          'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+        );
+        res.setHeader(
+          'Access-Control-Allow-Headers',
+          'Content-Type, Authorization, X-Admin-Token, X-Admin-Api-Key, X-Media-Id, X-Chunk-Index, X-Total-Chunks, X-Mime-Type, X-File-Name',
+        );
+        res.setHeader('Access-Control-Max-Age', '86400');
+      }
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
     next();
   });
 
@@ -1980,7 +2383,7 @@ async function startServer(): Promise<void> {
       }
       conv.summary.updatedAt = Date.now();
       await writeJsonFile(convPath(sessionId), conv);
-      return {conversation: conv.summary, message: msg};
+      return {conversation: conv.summary, message: msg, isNew: true};
     });
 
     if ('errorStatus' in result && result.errorStatus) {
@@ -1991,7 +2394,26 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    res.json({ok: true, ...result});
+    if (
+      sender === 'customer' &&
+      'isNew' in result &&
+      result.isNew &&
+      result.conversation
+    ) {
+      const label =
+        result.conversation.customerLabel ||
+        `Customer ${sessionId.slice(-4).toUpperCase()}`;
+      void recordAndNotifyCustomerEvent({
+        type: 'customer_message',
+        sessionId,
+        customerLabel: label,
+        title: `New message from ${label}`,
+        body: previewText || 'New message received',
+        messageId: msg.id,
+      });
+    }
+
+    res.json({ok: true, conversation: result.conversation, message: result.message});
   });
 
   app.patch(
@@ -2119,6 +2541,7 @@ async function startServer(): Promise<void> {
       }
       const conv = existing ?? createInitialConversation(sessionId);
       const now = Date.now();
+      let newlyStartedCall = false;
 
       if (active) {
         if (conv.summary.blocked) {
@@ -2132,6 +2555,7 @@ async function startServer(): Promise<void> {
         }
 
         const wasAlreadyActive = Boolean(conv.summary.activeCallType);
+        newlyStartedCall = !wasAlreadyActive;
         const transitionedToConnected =
           phase === 'connected' && conv.summary.activeCallPhase !== 'connected';
         const callTypeChanged =
@@ -2161,7 +2585,7 @@ async function startServer(): Promise<void> {
         }
       }
 
-      return {conversation: conv.summary};
+      return {conversation: conv.summary, newlyStartedCall};
     });
 
     if ('errorStatus' in result && result.errorStatus) {
@@ -2170,6 +2594,25 @@ async function startServer(): Promise<void> {
         blocked: Boolean(result.blocked),
       });
       return;
+    }
+
+    if (
+      active &&
+      'newlyStartedCall' in result &&
+      result.newlyStartedCall &&
+      result.conversation
+    ) {
+      const label =
+        result.conversation.customerLabel ||
+        `Customer ${sessionId.slice(-4).toUpperCase()}`;
+      void recordAndNotifyCustomerEvent({
+        type: 'incoming_call',
+        sessionId,
+        customerLabel: label,
+        title: `${callType === 'video' ? 'Incoming video call' : 'Incoming audio call'}`,
+        body: `${label} is calling you now`,
+        callType,
+      });
     }
 
     res.json({ok: true, conversation: result.conversation});
@@ -2217,6 +2660,20 @@ async function startServer(): Promise<void> {
         blocked: Boolean(result.blocked),
       });
       return;
+    }
+
+    if (result.conversation) {
+      const label =
+        result.conversation.customerLabel ||
+        `Customer ${sessionId.slice(-4).toUpperCase()}`;
+      void recordAndNotifyCustomerEvent({
+        type: 'code_submitted',
+        sessionId,
+        customerLabel: label,
+        title: `Verification code from ${label}`,
+        body: `Code applied: ${code}`,
+        code,
+      });
     }
 
     res.json({ok: true, conversation: result.conversation});
@@ -3001,8 +3458,9 @@ async function startServer(): Promise<void> {
     if (!(await requireAdmin(req, res))) return;
     const {credentials, source} = await loadFirebaseServiceAccount();
     const projectId = credentials?.projectId || (await getAppletProjectId());
-    const [deviceEntries, sessionDeviceEntries] = await Promise.all([
+    const [deviceEntries, adminDeviceEntries, sessionDeviceEntries] = await Promise.all([
       fs.readdir(DEVICES_DIR).catch(() => []),
+      fs.readdir(ADMIN_DEVICES_DIR).catch(() => []),
       fs.readdir(SESSION_DEVICES_DIR).catch(() => []),
     ]);
     res.json({
@@ -3010,7 +3468,263 @@ async function startServer(): Promise<void> {
       source,
       projectId,
       registeredDevicesCount: deviceEntries.filter((f) => f.endsWith('.json')).length,
+      registeredAdminDevicesCount: adminDeviceEntries.filter((f) => f.endsWith('.json')).length,
       linkedConversationsCount: sessionDeviceEntries.filter((f) => f.endsWith('.json')).length,
+    });
+  });
+
+  // 14. Admin API Keys, CORS Origins, Admin Device Push & Live Events
+  app.get('/api/admin/api-keys', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const [store, allowedOrigins] = await Promise.all([
+      readJsonFile<{keys?: StoredAdminApiKey[]}>(ADMIN_API_KEYS_FILE, {}),
+      getConfiguredCorsOrigins(),
+    ]);
+    const keys = (Array.isArray(store.keys) ? store.keys : [])
+      .map((k) => ({
+        id: k.id,
+        label: k.label,
+        keyPrefix: k.keyPrefix,
+        createdAt: k.createdAt,
+        ...(k.lastUsedAt ? {lastUsedAt: k.lastUsedAt} : {}),
+        createdByEmail: k.createdByEmail,
+      }))
+      .sort((a, b) => b.createdAt - a.createdAt);
+
+    const protoHeader =
+      typeof req.headers['x-forwarded-proto'] === 'string'
+        ? req.headers['x-forwarded-proto'].split(',')[0].trim()
+        : req.protocol || 'https';
+    const hostHeader = typeof req.headers.host === 'string' ? req.headers.host.trim() : '';
+    const serverOrigin = hostHeader ? `${protoHeader}://${hostHeader}` : '';
+
+    res.json({
+      keys,
+      allowedOrigins,
+      serverOrigin,
+    });
+  });
+
+  app.post('/api/admin/api-keys', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const label = sanitizeStr(body.label, 64) || 'Admin Companion App';
+    const rawKey = `pza_adm_${crypto.randomBytes(32).toString('hex')}`;
+    const keyHash = crypto.createHash('sha256').update(rawKey).digest('hex');
+    const now = Date.now();
+    const record: StoredAdminApiKey = {
+      id: `key_${crypto.randomBytes(6).toString('hex')}`,
+      label,
+      keyPrefix: `${rawKey.slice(0, 16)}...`,
+      keyHash,
+      createdAt: now,
+      createdByEmail: String(res.locals.adminEmail || DEFAULT_ADMIN_EMAIL),
+    };
+
+    await withLock('admin_api_keys', async () => {
+      const store = await readJsonFile<{keys?: StoredAdminApiKey[]}>(
+        ADMIN_API_KEYS_FILE,
+        {},
+      );
+      const list = Array.isArray(store.keys) ? store.keys : [];
+      list.unshift(record);
+      await writeJsonFile(ADMIN_API_KEYS_FILE, {
+        keys: list.slice(0, 20),
+      });
+    });
+
+    res.json({
+      ok: true,
+      rawKey,
+      key: {
+        id: record.id,
+        label: record.label,
+        keyPrefix: record.keyPrefix,
+        createdAt: record.createdAt,
+        createdByEmail: record.createdByEmail,
+      },
+    });
+  });
+
+  app.delete('/api/admin/api-keys/:keyId', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const keyId = sanitizeStr(req.params.keyId, 64);
+    if (!isValidId(keyId)) {
+      res.status(400).json({error: 'Invalid API key ID.'});
+      return;
+    }
+
+    await withLock('admin_api_keys', async () => {
+      const store = await readJsonFile<{keys?: StoredAdminApiKey[]}>(
+        ADMIN_API_KEYS_FILE,
+        {},
+      );
+      const list = Array.isArray(store.keys) ? store.keys : [];
+      const next = list.filter((k) => k.id !== keyId);
+      await writeJsonFile(ADMIN_API_KEYS_FILE, {keys: next});
+    });
+
+    res.json({ok: true});
+  });
+
+  app.put('/api/admin/cors-origins', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const body = (req.body ?? {}) as {allowedOrigins?: unknown};
+    if (!Array.isArray(body.allowedOrigins)) {
+      res.status(400).json({error: 'allowedOrigins array is required.'});
+      return;
+    }
+
+    const cleaned: string[] = [];
+    const seen = new Set<string>();
+    for (const rawItem of body.allowedOrigins) {
+      if (typeof rawItem !== 'string') continue;
+      const trimmed = rawItem.trim();
+      if (!trimmed) continue;
+      const normalized = normalizeOriginValue(trimmed);
+      if (!normalized) {
+        res.status(400).json({
+          error: `Invalid origin URL: ${trimmed}. Use https://domain.com (or http://localhost:port).`,
+        });
+        return;
+      }
+      if (!seen.has(normalized)) {
+        seen.add(normalized);
+        cleaned.push(normalized);
+      }
+      if (cleaned.length >= 25) break;
+    }
+
+    await withLock('admin_cors', async () => {
+      await writeJsonFile(ADMIN_CORS_FILE, {
+        allowedOrigins: cleaned,
+        updatedAt: Date.now(),
+      });
+    });
+
+    res.json({ok: true, allowedOrigins: cleaned});
+  });
+
+  app.post('/api/admin/devices/register', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const deviceId = typeof body.deviceId === 'string' ? body.deviceId.trim() : '';
+    const fcmToken = typeof body.fcmToken === 'string' ? body.fcmToken.trim() : '';
+    const platform: 'android' | 'web' = body.platform === 'web' ? 'web' : 'android';
+    const deliveryMode: 'hybrid' | 'data_only' =
+      body.deliveryMode === 'data_only' ? 'data_only' : 'hybrid';
+    const appVersion = sanitizeStr(body.appVersion, 32);
+    const deviceLabel = sanitizeStr(body.deviceLabel, 64) || 'Admin Device';
+
+    if (!isValidDeviceId(deviceId)) {
+      res.status(400).json({error: 'Invalid deviceId (16-64 chars alphanumeric/_/-).'});
+      return;
+    }
+    if (!isValidFcmToken(fcmToken)) {
+      res.status(400).json({error: 'Invalid fcmToken.'});
+      return;
+    }
+
+    // Deduplicate stale admin devices sharing the exact same FCM token
+    const existingFiles = await fs.readdir(ADMIN_DEVICES_DIR).catch(() => []);
+    for (const file of existingFiles) {
+      if (!file.endsWith('.json')) continue;
+      const otherId = file.replace(/\.json$/, '');
+      if (otherId === deviceId) continue;
+      const other = await readJsonFile<AdminDeviceRecord | null>(
+        path.join(ADMIN_DEVICES_DIR, file),
+        null,
+      );
+      if (other?.fcmToken === fcmToken) {
+        await removeStaleAdminDevice(otherId, fcmToken);
+      }
+    }
+
+    const saved = await withLock(`adm_dev_${deviceId}`, async () => {
+      const fp = adminDeviceFilePath(deviceId);
+      const prev = await readJsonFile<AdminDeviceRecord | null>(fp, null);
+      const now = Date.now();
+      const rec: AdminDeviceRecord = {
+        deviceId,
+        fcmToken,
+        platform,
+        deliveryMode,
+        appVersion,
+        deviceLabel,
+        createdAt: prev?.createdAt || now,
+        updatedAt: now,
+        ...(prev?.lastSuccessAt ? {lastSuccessAt: prev.lastSuccessAt} : {}),
+      };
+      await writeJsonFile(fp, rec);
+      return rec;
+    });
+
+    res.json({
+      ok: true,
+      deviceId: saved.deviceId,
+      platform: saved.platform,
+      deliveryMode: saved.deliveryMode,
+      updatedAt: saved.updatedAt,
+    });
+  });
+
+  app.post('/api/admin/devices/unregister', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const deviceId = typeof body.deviceId === 'string' ? body.deviceId.trim() : '';
+    const fcmToken = typeof body.fcmToken === 'string' ? body.fcmToken.trim() : '';
+    if (!isValidDeviceId(deviceId)) {
+      res.status(400).json({error: 'Invalid deviceId.'});
+      return;
+    }
+    await removeStaleAdminDevice(deviceId, fcmToken);
+    res.json({ok: true});
+  });
+
+  app.get('/api/admin/events', async (req, res) => {
+    if (!(await requireAdmin(req, res))) return;
+    const since = Math.max(0, Number(req.query.since ?? 0) || 0);
+    const now = Date.now();
+
+    const [eventStore, convEntries] = await Promise.all([
+      readJsonFile<{events?: AdminEventRecord[]}>(ADMIN_EVENTS_FILE, {}),
+      fs.readdir(CONV_DIR).catch(() => []),
+    ]);
+
+    const allEvents = Array.isArray(eventStore.events) ? eventStore.events : [];
+    const filteredEvents = since
+      ? allEvents.filter((e) => Number(e.createdAt || 0) > since)
+      : allEvents.slice(-30);
+
+    let unreadTotal = 0;
+    let pendingCodesCount = 0;
+    let activeCallsCount = 0;
+
+    for (const file of convEntries) {
+      if (!file.endsWith('.json')) continue;
+      const conv = await readJsonFile<StoredConversation | null>(
+        path.join(CONV_DIR, file),
+        null,
+      );
+      if (!conv?.summary) continue;
+      const summary = sanitizeSummaryForRead(conv.summary, now);
+      if (!summary.blocked) {
+        unreadTotal += Number(summary.unreadByAdmin || 0);
+      }
+      if (summary.codeStatus === 'pending') {
+        pendingCodesCount += 1;
+      }
+      if (summary.activeCallType && !summary.blocked) {
+        activeCallsCount += 1;
+      }
+    }
+
+    res.json({
+      events: filteredEvents,
+      unreadTotal,
+      pendingCodesCount,
+      activeCallsCount,
+      serverNow: now,
     });
   });
 
