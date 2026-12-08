@@ -1811,7 +1811,10 @@ if ($method === 'GET' && $route === '/branding/icon.png') {
     exit;
 }
 
-if ($method === 'GET' && $route === '/settings/branding') {
+if ($method === 'GET' && ($route === '/settings/branding' || $route === '/admin/settings/branding')) {
+    if ($route === '/admin/settings/branding') {
+        requireAdmin();
+    }
     $branding = readJsonFile(DATA_DIR . '/branding.json', defaultBranding());
     sendJson(200, $branding);
 }
@@ -1831,8 +1834,15 @@ if ($method === 'PUT' && $route === '/admin/settings/branding') {
 }
 
 // 3. Welcome call config
-if ($method === 'GET' && $route === '/settings/welcome-call') {
+if ($method === 'GET' && ($route === '/settings/welcome-call' || $route === '/admin/settings/welcome-call')) {
+    if ($route === '/admin/settings/welcome-call') {
+        requireAdmin();
+    }
     $cfg = readJsonFile(DATA_DIR . '/welcome_call.json', defaultWelcomeCall());
+    $vid = trim((string) ($cfg['videoId'] ?? ''));
+    if ($vid !== '' && isValidId($vid)) {
+        $cfg['videoUrl'] = '/api/media/' . $vid;
+    }
     sendJson(200, $cfg);
 }
 
@@ -1853,13 +1863,36 @@ if ($method === 'PUT' && $route === '/admin/settings/welcome-call') {
     sendJson(200, $saved);
 }
 
+function hydrateSequenceAudioUrlsPhp(array $messages): array
+{
+    $out = [];
+    foreach ($messages as $item) {
+        if (!is_array($item)) {
+            $out[] = $item;
+            continue;
+        }
+        if (($item['type'] ?? '') === 'audio' && is_array($item['audio'] ?? null)) {
+            $sid = trim((string) ($item['audio']['storageId'] ?? ''));
+            if ($sid !== '' && isValidId($sid)) {
+                $item['audio']['url'] = '/api/media/' . $sid;
+            }
+        }
+        $out[] = $item;
+    }
+    return $out;
+}
+
 // 4. Auto-reply sequences
-if (preg_match('#^/settings/sequences/([a-zA-Z0-9_-]+)$#', $route, $m) && $method === 'GET') {
+if ($method === 'GET' && preg_match('#^/(?:admin/)?settings/sequences/([a-zA-Z0-9_-]+)$#', $route, $m)) {
+    if (strpos($route, '/admin/') === 0) {
+        requireAdmin();
+    }
     $key = $m[1];
     if (!in_array($key, VALID_SEQUENCES, true)) {
         sendJson(404, ['error' => 'Invalid sequence key.']);
     }
     $seq = readJsonFile(SEQ_DIR . '/' . $key . '.json', defaultSequence());
+    $seq['messages'] = hydrateSequenceAudioUrlsPhp(is_array($seq['messages'] ?? null) ? $seq['messages'] : []);
     sendJson(200, $seq);
 }
 
@@ -1907,7 +1940,10 @@ if (preg_match('#^/admin/settings/sequences/([a-zA-Z0-9_-]+)$#', $route, $m) && 
 }
 
 // 4b. Keyword-based auto-replies (triggered after built-in stages finish)
-if ($method === 'GET' && $route === '/settings/keyword-replies') {
+if ($method === 'GET' && ($route === '/settings/keyword-replies' || $route === '/admin/settings/keyword-replies')) {
+    if ($route === '/admin/settings/keyword-replies') {
+        requireAdmin();
+    }
     $cfg = readJsonFile(KEYWORD_REPLIES_FILE, [
         'enabled' => true,
         'rules' => [],
@@ -1916,9 +1952,17 @@ if ($method === 'GET' && $route === '/settings/keyword-replies') {
     if (!is_array($cfg)) {
         $cfg = ['enabled' => true, 'rules' => [], 'updatedAt' => nowMs()];
     }
+    $rawRules = is_array($cfg['rules'] ?? null) ? array_values($cfg['rules']) : [];
+    $rules = [];
+    foreach ($rawRules as $rule) {
+        if (is_array($rule)) {
+            $rule['messages'] = hydrateSequenceAudioUrlsPhp(is_array($rule['messages'] ?? null) ? $rule['messages'] : []);
+        }
+        $rules[] = $rule;
+    }
     sendJson(200, [
         'enabled' => isset($cfg['enabled']) ? (bool) $cfg['enabled'] : true,
-        'rules' => is_array($cfg['rules'] ?? null) ? array_values($cfg['rules']) : [],
+        'rules' => $rules,
         'updatedAt' => (int) ($cfg['updatedAt'] ?? nowMs()),
     ]);
 }
@@ -2068,7 +2112,17 @@ if ($method === 'GET' && $route === '/admin/pwa-installs') {
 if ($method === 'GET' && $route === '/admin/video-gallery') {
     requireAdmin();
     $all = readJsonFile(DATA_DIR . '/video_gallery.json', []);
-    $items = array_values(array_filter($all, 'is_array'));
+    $items = [];
+    foreach ($all as $item) {
+        if (!is_array($item)) {
+            continue;
+        }
+        $vid = trim((string) ($item['videoId'] ?? ''));
+        if ($vid !== '' && isValidId($vid)) {
+            $item['videoUrl'] = '/api/media/' . $vid;
+        }
+        $items[] = $item;
+    }
     usort($items, static fn($a, $b) => ((int) ($b['updatedAt'] ?? 0)) <=> ((int) ($a['updatedAt'] ?? 0)));
     sendJson(200, ['items' => $items]);
 }

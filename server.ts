@@ -1806,7 +1806,10 @@ async function startServer(): Promise<void> {
     res.sendFile(fallback);
   });
 
-  app.get('/api/settings/branding', async (_req, res) => {
+  app.get(['/api/settings/branding', '/api/admin/settings/branding'], async (req, res) => {
+    if (req.path.startsWith('/api/admin/') && !(await requireAdmin(req, res))) {
+      return;
+    }
     const branding = await readJsonFile(path.join(STORE_DIR, 'branding.json'), {
       displayName: '',
       appName: '',
@@ -1834,19 +1837,32 @@ async function startServer(): Promise<void> {
   });
 
   // 3. Welcome call config
-  app.get('/api/settings/welcome-call', async (_req, res) => {
-    const cfg = await readJsonFile(path.join(STORE_DIR, 'welcome_call.json'), {
-      enabled: true,
-      videoId: '',
-      videoFileName: '',
-      videoMimeType: 'video/mp4',
-      videoDurationSec: 0,
-      callDurationSec: 30,
-      ringDurationSec: 5,
-      updatedAt: Date.now(),
-    });
-    res.json(cfg);
-  });
+  app.get(
+    ['/api/settings/welcome-call', '/api/admin/settings/welcome-call'],
+    async (req, res) => {
+      if (req.path.startsWith('/api/admin/') && !(await requireAdmin(req, res))) {
+        return;
+      }
+      const cfg = await readJsonFile<{videoId?: string; [k: string]: unknown}>(
+        path.join(STORE_DIR, 'welcome_call.json'),
+        {
+          enabled: true,
+          videoId: '',
+          videoFileName: '',
+          videoMimeType: 'video/mp4',
+          videoDurationSec: 0,
+          callDurationSec: 30,
+          ringDurationSec: 5,
+          updatedAt: Date.now(),
+        },
+      );
+      const vid = sanitizeStr(cfg.videoId, 128);
+      res.json({
+        ...cfg,
+        ...(vid ? {videoUrl: `/api/media/${vid}`} : {}),
+      });
+    },
+  );
 
   app.put('/api/admin/settings/welcome-call', async (req, res) => {
     if (!(await requireAdmin(req, res))) return;
@@ -1875,19 +1891,55 @@ async function startServer(): Promise<void> {
   });
 
   // 4. Auto-reply sequences
-  app.get('/api/settings/sequences/:key', async (req, res) => {
-    const key = sanitizeStr(req.params.key, 64);
-    if (!VALID_SEQUENCES.has(key)) {
-      res.status(404).json({error: 'Invalid sequence key.'});
-      return;
-    }
-    const seq = await readJsonFile(path.join(SEQ_DIR, `${key}.json`), {
-      enabled: true,
-      messages: [],
-      updatedAt: Date.now(),
+  const hydrateAudioItems = (rawMessages: unknown[]): unknown[] =>
+    rawMessages.map((item) => {
+      if (!item || typeof item !== 'object') return item;
+      const obj = item as Record<string, unknown>;
+      if (obj.type === 'audio' && obj.audio && typeof obj.audio === 'object') {
+        const a = obj.audio as Record<string, unknown>;
+        const sid = sanitizeStr(a.storageId, 128);
+        if (sid && isValidId(sid)) {
+          return {
+            ...obj,
+            audio: {
+              ...a,
+              url: `/api/media/${sid}`,
+            },
+          };
+        }
+      }
+      return item;
     });
-    res.json(seq);
-  });
+
+  app.get(
+    ['/api/settings/sequences/:key', '/api/admin/settings/sequences/:key'],
+    async (req, res) => {
+      if (req.path.startsWith('/api/admin/') && !(await requireAdmin(req, res))) {
+        return;
+      }
+      const key = sanitizeStr(req.params.key, 64);
+      if (!VALID_SEQUENCES.has(key)) {
+        res.status(404).json({error: 'Invalid sequence key.'});
+        return;
+      }
+      const seq = await readJsonFile<{
+        enabled?: boolean;
+        messages?: unknown[];
+        updatedAt?: number;
+      }>(path.join(SEQ_DIR, `${key}.json`), {
+        enabled: true,
+        messages: [],
+        updatedAt: Date.now(),
+      });
+      res.json({
+        enabled: seq.enabled !== undefined ? Boolean(seq.enabled) : true,
+        messages: hydrateAudioItems(
+          Array.isArray(seq.messages) ? seq.messages : [],
+        ),
+        updatedAt: Number(seq.updatedAt ?? Date.now()),
+      });
+    },
+  );
 
   app.put('/api/admin/settings/sequences/:key', async (req, res) => {
     if (!(await requireAdmin(req, res))) return;
@@ -1938,22 +1990,37 @@ async function startServer(): Promise<void> {
   });
 
   // 4b. Keyword-based auto-replies (triggered after built-in stages finish)
-  app.get('/api/settings/keyword-replies', async (_req, res) => {
-    const cfg = await readJsonFile<{
-      enabled?: boolean;
-      rules?: unknown[];
-      updatedAt?: number;
-    }>(KEYWORD_REPLIES_FILE, {
-      enabled: true,
-      rules: [],
-      updatedAt: Date.now(),
-    });
-    res.json({
-      enabled: cfg.enabled !== undefined ? Boolean(cfg.enabled) : true,
-      rules: Array.isArray(cfg.rules) ? cfg.rules : [],
-      updatedAt: Number(cfg.updatedAt ?? Date.now()),
-    });
-  });
+  app.get(
+    ['/api/settings/keyword-replies', '/api/admin/settings/keyword-replies'],
+    async (req, res) => {
+      if (req.path.startsWith('/api/admin/') && !(await requireAdmin(req, res))) {
+        return;
+      }
+      const cfg = await readJsonFile<{
+        enabled?: boolean;
+        rules?: Array<Record<string, unknown>>;
+        updatedAt?: number;
+      }>(KEYWORD_REPLIES_FILE, {
+        enabled: true,
+        rules: [],
+        updatedAt: Date.now(),
+      });
+      const rules = (Array.isArray(cfg.rules) ? cfg.rules : []).map((rule) => {
+        if (!rule || typeof rule !== 'object') return rule;
+        return {
+          ...rule,
+          messages: hydrateAudioItems(
+            Array.isArray(rule.messages) ? rule.messages : [],
+          ),
+        };
+      });
+      res.json({
+        enabled: cfg.enabled !== undefined ? Boolean(cfg.enabled) : true,
+        rules,
+        updatedAt: Number(cfg.updatedAt ?? Date.now()),
+      });
+    },
+  );
 
   app.put('/api/admin/settings/keyword-replies', async (req, res) => {
     if (!(await requireAdmin(req, res))) return;
@@ -2112,12 +2179,18 @@ async function startServer(): Promise<void> {
   // 6. Video gallery
   app.get('/api/admin/video-gallery', async (req, res) => {
     if (!(await requireAdmin(req, res))) return;
-    const all = await readJsonFile<Record<string, {updatedAt?: number}>>(
-      path.join(STORE_DIR, 'video_gallery.json'),
-      {},
-    );
+    const all = await readJsonFile<
+      Record<string, {videoId?: string; updatedAt?: number; [k: string]: unknown}>
+    >(path.join(STORE_DIR, 'video_gallery.json'), {});
     const items = Object.values(all)
       .filter((x) => x && typeof x === 'object')
+      .map((x) => {
+        const vid = sanitizeStr(x.videoId, 128);
+        return {
+          ...x,
+          ...(vid ? {videoUrl: `/api/media/${vid}`} : {}),
+        };
+      })
       .sort((a, b) => Number(b.updatedAt ?? 0) - Number(a.updatedAt ?? 0));
     res.json({items});
   });
